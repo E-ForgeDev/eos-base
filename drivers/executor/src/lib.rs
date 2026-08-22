@@ -187,8 +187,32 @@ impl<Hw: Hardware> LocalExecutor<Hw> {
         if self.intx {
             let mut buf = [0_u8; core::mem::size_of::<usize>()];
             if (&self.irq_handle).read(&mut buf).unwrap() != 0 {
-                let amount = (&self.irq_handle).write(&buf).unwrap();
-                assert!(amount == core::mem::size_of::<usize>());
+                // A legacy INTx line is SHARED: irq_trigger fans one interrupt out to every
+                // handle registered on it, which the kernel deliberately permits (E-OS R-401d).
+                // So the line's counter can advance between our read and our write, and the
+                // kernel then answers the acknowledgement with Ok(0) -- "stale, not yours to
+                // unmask" (kernel src/scheme/irq.rs: `if ack != current { return Ok(0) }`).
+                //
+                // That is a normal outcome, not an error. COUNTS is bumped only by
+                // irq_trigger, so a stale ack means a NEWER interrupt has already arrived --
+                // and it re-triggered this handle too, so the next react() acks the current
+                // count and re-enables the line. Nothing is lost by skipping.
+                //
+                // This used to `assert!` the write consumed size_of::<usize>() bytes, which
+                // aborted nvmed the moment two devices shared an INTx line (E-OS R-F17): a
+                // kernel return value that is correct by design killed the storage driver
+                // mid-boot. A daemon must log and carry on, never abort on a recoverable
+                // case (CLAUDE.md 3).
+                match (&self.irq_handle).write(&buf) {
+                    // Stale ack: a newer interrupt is already pending; it will unmask.
+                    Ok(0) => {}
+                    Ok(n) if n == core::mem::size_of::<usize>() => {}
+                    Ok(n) => log::warn!(
+                        "irq ack: short write of {n} bytes, expected 0 or {}",
+                        core::mem::size_of::<usize>()
+                    ),
+                    Err(err) => log::warn!("irq ack failed: {err}"),
+                }
             }
         }
 
