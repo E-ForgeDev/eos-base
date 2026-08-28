@@ -184,42 +184,41 @@ impl<Hw: Hardware> LocalExecutor<Hw> {
             return;
         }
 
-        if self.intx {
-            let mut buf = [0_u8; core::mem::size_of::<usize>()];
-            if (&self.irq_handle).read(&mut buf).unwrap() != 0 {
-                // A legacy INTx line is SHARED: irq_trigger fans one interrupt out to every
-                // handle registered on it, which the kernel deliberately permits (E-OS R-401d).
-                // So the line's counter can advance between our read and our write, and the
-                // kernel then answers the acknowledgement with Ok(0) -- "stale, not yours to
-                // unmask" (kernel src/scheme/irq.rs: `if ack != current { return Ok(0) }`).
-                //
-                // That is a normal outcome, not an error. COUNTS is bumped only by
-                // irq_trigger, so a stale ack means a NEWER interrupt has already arrived --
-                // and it re-triggered this handle too, so the next react() acks the current
-                // count and re-enables the line. Nothing is lost by skipping.
-                //
-                // This used to `assert!` the write consumed size_of::<usize>() bytes, which
-                // aborted nvmed the moment two devices shared an INTx line (E-OS R-F17): a
-                // kernel return value that is correct by design killed the storage driver
-                // mid-boot. A daemon must log and carry on, never abort on a recoverable
-                // case (CLAUDE.md 3).
-                match (&self.irq_handle).write(&buf) {
-                    // Stale ack: a newer interrupt is already pending; it will unmask.
-                    Ok(0) => {}
-                    Ok(n) if n == core::mem::size_of::<usize>() => {}
-                    Ok(n) => log::warn!(
-                        "irq ack: short write of {n} bytes, expected 0 or {}",
-                        core::mem::size_of::<usize>()
-                    ),
-                    Err(err) => log::warn!("irq ack failed: {err}"),
-                }
-            }
-        }
+        // A legacy INTx line is SHARED: irq_trigger fans one interrupt out to every handle
+        // registered on it, which the kernel deliberately permits (E-OS R-401d). READ the
+        // handle here -- that consumes the event and keeps the reactor from spinning -- but
+        // do NOT acknowledge yet.
+        //
+        // Acknowledging is what UNMASKS the line (kernel src/scheme/irq.rs:441-467: the
+        // first handle to ack with the current count calls IRQ_CHIP.irq_enable; there is no
+        // waiting for the others). Doing that before poll_cqes means a driver releases a
+        // level-triggered line for an interrupt that was never its own, while the OTHER
+        // device is still asserting it -- so it re-fires at once, and again, and again.
+        //
+        // Measured (E-OS R-F18), same image, same harness, /scheme/sys/irq after login,
+        // one variable changed -- the PCI slot, since the INTx line is (slot + pin) % 4:
+        //
+        //     nothing sharing a line                      highest counter     7,955
+        //     nvme sharing line 2 with xHCI            virq 37 = 16,829,830
+        //     two nvmes sharing line 0, xHCI quiet     virq 35 =  2,501,072
+        //
+        // So it is not an xHCI problem, as R-F18 said for a long time: ANY two devices on
+        // one line storm. With this ordering, the same shared-line configuration measures
+        // virq 37 = 8, and the reproducer's worst row (a second disk on the xHCI line)
+        // drops from 160s to 16s.
+        let mut intx_buf = [0_u8; core::mem::size_of::<usize>()];
+        let intx_pending = if self.intx {
+            (&self.irq_handle).read(&mut intx_buf).unwrap_or(0) != 0
+        } else {
+            false
+        };
 
         // TODO: The kernel should probably do the masking (when using MSI/MSI-X at least), which
         // should happen before EOI messages to the interrupt controller.
         Hw::mask_vector(&self.global_ctxt, self.vector);
+        let completions = core::cell::Cell::new(0usize);
         Hw::poll_cqes(&self.global_ctxt, |cq_id, cqe| {
+            completions.set(completions.get() + 1);
             if let Some((fut_idx, comp_ptr)) = self
                 .awaiting_completion
                 .borrow_mut()
@@ -241,6 +240,29 @@ impl<Hw: Hardware> LocalExecutor<Hw> {
                 }
             }
         });
+        // Acknowledge ONLY if our own device actually reported something. If it did not,
+        // this interrupt belonged to the other device on the line, and staying quiet leaves
+        // the line masked for its real owner to release.
+        //
+        // The write can still answer Ok(0) -- "stale, not yours to unmask" -- when the
+        // counter advanced between our read and our write. That is a normal outcome, not an
+        // error: COUNTS is bumped only by irq_trigger, so a stale ack means a NEWER
+        // interrupt has already arrived and re-triggered this handle too. This used to
+        // `assert!` on it, which aborted nvmed the moment two devices shared a line
+        // (E-OS R-F17): a kernel return value that is correct by design killed the storage
+        // driver mid-boot. A daemon logs and carries on (CLAUDE.md 3).
+        if intx_pending && completions.get() > 0 {
+            match (&self.irq_handle).write(&intx_buf) {
+                Ok(0) => {}
+                Ok(n) if n == core::mem::size_of::<usize>() => {}
+                Ok(n) => log::warn!(
+                    "irq ack: short write of {n} bytes, expected 0 or {}",
+                    core::mem::size_of::<usize>()
+                ),
+                Err(err) => log::warn!("irq ack failed: {err}"),
+            }
+        }
+
         Hw::unmask_vector(&self.global_ctxt, self.vector);
     }
     pub async fn submit(&self, sq_id: Hw::SqId, cmd: Hw::Sqe) -> Hw::Cqe {
