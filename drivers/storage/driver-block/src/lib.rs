@@ -192,35 +192,80 @@ impl<T: Disk> DiskWrapper<T> {
         self.disk.size()
     }
 
+    /// Blocks left from `block` to the end of the device, or of the partition when one is
+    /// addressed. `Disk::size()` is in BYTES, `Partition::size` in blocks.
+    fn blocks_available(&self, part_num: Option<usize>, block: u64) -> syscall::Result<u64> {
+        match part_num {
+            Some(part_num) => {
+                let part = self
+                    .pt
+                    .as_ref()
+                    .ok_or(syscall::Error::new(EBADF))?
+                    .partitions
+                    .get(part_num)
+                    .ok_or(syscall::Error::new(EBADF))?;
+
+                if block >= part.size {
+                    return Err(syscall::Error::new(EOVERFLOW));
+                }
+                Ok(part.size - block)
+            }
+            None => {
+                let blocks = self.disk.size() / u64::from(self.disk.block_size());
+                Ok(blocks.saturating_sub(block))
+            }
+        }
+    }
+
+    fn abs_block(&self, part_num: Option<usize>, block: u64) -> syscall::Result<u64> {
+        match part_num {
+            Some(part_num) => {
+                let part = self
+                    .pt
+                    .as_ref()
+                    .ok_or(syscall::Error::new(EBADF))?
+                    .partitions
+                    .get(part_num)
+                    .ok_or(syscall::Error::new(EBADF))?;
+                Ok(part.start_lba + block)
+            }
+            None => Ok(block),
+        }
+    }
+
     pub async fn read(
         &mut self,
         part_num: Option<usize>,
         block: u64,
         buf: &mut [u8],
     ) -> syscall::Result<usize> {
-        if buf.len() as u64 % u64::from(self.disk.block_size()) != 0 {
+        let block_size = u64::from(self.disk.block_size());
+        if buf.len() as u64 % block_size != 0 {
             return Err(Error::new(EINVAL));
         }
 
-        if let Some(part_num) = part_num {
-            let part = self
-                .pt
-                .as_ref()
-                .ok_or(syscall::Error::new(EBADF))?
-                .partitions
-                .get(part_num)
-                .ok_or(syscall::Error::new(EBADF))?;
-
-            if block >= part.size {
-                return Err(syscall::Error::new(EOVERFLOW));
-            }
-
-            let abs_block = part.start_lba + block;
-
-            self.disk.read(abs_block, buf).await
-        } else {
-            self.disk.read(block, buf).await
+        // MEASURED (E-OS `R-F32` and a partition-boundary leak found with it, 2026-09-05):
+        // a request that starts inside the device (or partition) but reaches past its end used
+        // to be forwarded to the driver unchanged. Two consequences, both reproduced on a
+        // file-backed disk: the medium's last blocks were unreadable by ordinary tools, because
+        // the driver answered the over-long request with an I/O error instead of a short read
+        // (`ahcid` on an ATAPI disc: sense key 5, ILLEGAL REQUEST); and a read that crossed a
+        // partition's end silently returned the NEIGHBOURING partition's blocks -- an ESP read
+        // could hand out filesystem bytes. Clamp to what is actually addressable and return a
+        // short count, which is what every caller of a block device expects at the end.
+        let available = self.blocks_available(part_num, block)?;
+        if available == 0 {
+            return Ok(0);
         }
+        let max_len = (available * block_size) as usize;
+        let buf = if buf.len() > max_len {
+            &mut buf[..max_len]
+        } else {
+            buf
+        };
+
+        let abs_block = self.abs_block(part_num, block)?;
+        self.disk.read(abs_block, buf).await
     }
 
     pub async fn write(
@@ -229,29 +274,22 @@ impl<T: Disk> DiskWrapper<T> {
         block: u64,
         buf: &[u8],
     ) -> syscall::Result<usize> {
-        if buf.len() as u64 % u64::from(self.disk.block_size()) != 0 {
+        let block_size = u64::from(self.disk.block_size());
+        if buf.len() as u64 % block_size != 0 {
             return Err(Error::new(EINVAL));
         }
 
-        if let Some(part_num) = part_num {
-            let part = self
-                .pt
-                .as_ref()
-                .ok_or(syscall::Error::new(EBADF))?
-                .partitions
-                .get(part_num)
-                .ok_or(syscall::Error::new(EBADF))?;
-
-            if block >= part.size {
-                return Err(syscall::Error::new(EOVERFLOW));
-            }
-
-            let abs_block = part.start_lba + block;
-
-            self.disk.write(abs_block, buf).await
-        } else {
-            self.disk.write(block, buf).await
+        // The same clamp as `read`, and here it is not merely a wrong answer that it prevents:
+        // an unclamped write crossing a partition's end would land in the NEXT partition.
+        let available = self.blocks_available(part_num, block)?;
+        if available == 0 {
+            return Ok(0);
         }
+        let max_len = (available * block_size) as usize;
+        let buf = if buf.len() > max_len { &buf[..max_len] } else { buf };
+
+        let abs_block = self.abs_block(part_num, block)?;
+        self.disk.write(abs_block, buf).await
     }
 }
 
