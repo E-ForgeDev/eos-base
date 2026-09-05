@@ -299,6 +299,23 @@ impl<T: Disk> DiskWrapper<T> {
     }
 }
 
+/// Turn a byte offset into a block number, refusing one that is not on a block boundary.
+///
+/// MEASURED (E-OS, 2026-09-05): `offset / block_size` silently dropped the remainder, so a read
+/// at, say, byte 6660 of a partition answered with the block that starts at 6656 -- **different
+/// data, no error**. It is how a `fatfs` probe came to print a FAT root directory as sixteen
+/// identical entries (each 32-byte entry read landed on the same block start) and how E-OS
+/// `R-F31` was first mis-filed as "the driver returns a wrong sector". The buffer length is
+/// already required to be a whole number of blocks a few lines down in `DiskWrapper`; an offset
+/// that is not on a boundary now gets the same answer instead of quietly wrong bytes.
+fn offset_to_block(offset: u64, block_size: u32) -> Result<u64> {
+    let block_size = u64::from(block_size);
+    if offset % block_size != 0 {
+        return Err(Error::new(EINVAL));
+    }
+    Ok(offset / block_size)
+}
+
 pub struct DiskScheme<T> {
     inner: DiskSchemeInner<T>,
     state: SchemeState,
@@ -638,12 +655,12 @@ impl<T: Disk> SchemeAsync for DiskSchemeInner<T> {
             }
             Handle::Disk(number) => {
                 let disk = self.disks.get_mut(&number).ok_or(Error::new(EBADF))?;
-                let block = offset / u64::from(disk.block_size());
+                let block = offset_to_block(offset, disk.block_size())?;
                 disk.read(None, block, buf).await
             }
             Handle::Partition(disk_num, part_num) => {
                 let disk = self.disks.get_mut(&disk_num).ok_or(Error::new(EBADF))?;
-                let block = offset / u64::from(disk.block_size());
+                let block = offset_to_block(offset, disk.block_size())?;
                 disk.read(Some(part_num as usize), block, buf).await
             }
             Handle::SchemeRoot => Err(Error::new(EBADF)),
@@ -662,12 +679,12 @@ impl<T: Disk> SchemeAsync for DiskSchemeInner<T> {
             Handle::List(_) => Err(Error::new(EBADF)),
             Handle::Disk(number) => {
                 let disk = self.disks.get_mut(&number).ok_or(Error::new(EBADF))?;
-                let block = offset / u64::from(disk.block_size());
+                let block = offset_to_block(offset, disk.block_size())?;
                 disk.write(None, block, buf).await
             }
             Handle::Partition(disk_num, part_num) => {
                 let disk = self.disks.get_mut(&disk_num).ok_or(Error::new(EBADF))?;
-                let block = offset / u64::from(disk.block_size());
+                let block = offset_to_block(offset, disk.block_size())?;
                 disk.write(Some(part_num as usize), block, buf).await
             }
             Handle::SchemeRoot => Err(Error::new(EBADF)),
