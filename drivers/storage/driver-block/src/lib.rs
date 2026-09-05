@@ -281,9 +281,15 @@ impl<T: Disk> DiskWrapper<T> {
 
         // The same clamp as `read`, and here it is not merely a wrong answer that it prevents:
         // an unclamped write crossing a partition's end would land in the NEXT partition.
+        //
+        // A write that STARTS at or past the end must not answer `Ok(0)` the way a read does.
+        // `Ok(0)` is end-of-file for a reader, but for a writer it is a silent zero-byte
+        // success: a caller looping `while written < len` would spin forever. The partition
+        // arm of `blocks_available` already returns EOVERFLOW there; give the whole-device arm
+        // the same answer instead of a zero.
         let available = self.blocks_available(part_num, block)?;
         if available == 0 {
-            return Ok(0);
+            return Err(syscall::Error::new(EOVERFLOW));
         }
         let max_len = (available * block_size) as usize;
         let buf = if buf.len() > max_len { &buf[..max_len] } else { buf };
