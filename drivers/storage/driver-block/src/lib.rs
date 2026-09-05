@@ -257,8 +257,14 @@ impl<T: Disk> DiskWrapper<T> {
         if available == 0 {
             return Ok(0);
         }
-        let max_len = (available * block_size) as usize;
-        let buf = if buf.len() > max_len {
+        // `available * block_size` is a BYTE count and both factors are u64, so casting it to
+        // `usize` truncates on a 32-bit target (the tree still builds i586): a 4 GiB medium
+        // would give `max_len == 0` and this clamp would hand the driver an empty buffer --
+        // a false EOF for a reader. Compare in u64 and only narrow when the request really is
+        // longer than what is left.
+        let max_len = available * block_size;
+        let buf = if buf.len() as u64 > max_len {
+            let max_len = usize::try_from(max_len).map_err(|_| Error::new(EINVAL))?;
             &mut buf[..max_len]
         } else {
             buf
@@ -291,8 +297,14 @@ impl<T: Disk> DiskWrapper<T> {
         if available == 0 {
             return Err(syscall::Error::new(EOVERFLOW));
         }
-        let max_len = (available * block_size) as usize;
-        let buf = if buf.len() > max_len { &buf[..max_len] } else { buf };
+        // Same u64 comparison as `read`: an `as usize` here would truncate on a 32-bit build.
+        let max_len = available * block_size;
+        let buf = if buf.len() as u64 > max_len {
+            let max_len = usize::try_from(max_len).map_err(|_| Error::new(EINVAL))?;
+            &buf[..max_len]
+        } else {
+            buf
+        };
 
         let abs_block = self.abs_block(part_num, block)?;
         self.disk.write(abs_block, buf).await
