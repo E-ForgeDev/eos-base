@@ -208,11 +208,11 @@ unsafe impl plain::Plain for Write16 {}
 impl Write16 {
     pub const fn new(lba: u64, transfer_len: u32, control: u8) -> Self {
         Self {
-            // TODO
             opcode: Opcode::Write16 as u8,
             a: 0,
-            lba,
-            transfer_len,
+            // SBC: both fields are big-endian on the wire, exactly as Read16::new writes them.
+            lba: u64::to_be(lba),
+            transfer_len: u32::to_be(transfer_len),
             b: 0,
             control,
         }
