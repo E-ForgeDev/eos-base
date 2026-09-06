@@ -223,9 +223,16 @@ impl Disk for AtaDisk {
                 chan.busmaster_status.write(0b110);
             }
 
-            // Select drive
-            //TODO: upper part of LBA 28
-            chan.device_select.write(0xE0 | (self.dev << 4));
+            // Select drive. In LBA28 the low nibble of this register carries address bits
+            // 27:24; the three lba_* ports below carry only 23:0. Omitting it truncated every
+            // access above 8 GiB to `block & 0xFFFFFF` -- silently, and in both directions.
+            // In LBA48 those bits travel in the high group instead, so the nibble stays zero.
+            let dev_head = if self.lba_48 {
+                0xE0 | (self.dev << 4)
+            } else {
+                0xE0 | (self.dev << 4) | ((block >> 24) as u8 & 0x0F)
+            };
+            chan.device_select.write(dev_head);
 
             if self.lba_48 {
                 // Set high sector count and LBA
@@ -367,9 +374,16 @@ impl Disk for AtaDisk {
                 chan.buf[..chunk.len()].copy_from_slice(chunk);
             }
 
-            // Select drive
-            //TODO: upper part of LBA 28
-            chan.device_select.write(0xE0 | (self.dev << 4));
+            // Select drive. In LBA28 the low nibble of this register carries address bits
+            // 27:24; the three lba_* ports below carry only 23:0. Omitting it truncated every
+            // access above 8 GiB to `block & 0xFFFFFF` -- silently, and in both directions.
+            // In LBA48 those bits travel in the high group instead, so the nibble stays zero.
+            let dev_head = if self.lba_48 {
+                0xE0 | (self.dev << 4)
+            } else {
+                0xE0 | (self.dev << 4) | ((block >> 24) as u8 & 0x0F)
+            };
+            chan.device_select.write(dev_head);
 
             if self.lba_48 {
                 // Set high sector count and LBA
