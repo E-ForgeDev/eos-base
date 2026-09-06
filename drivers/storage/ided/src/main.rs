@@ -184,6 +184,16 @@ fn daemon(daemon: daemon::Daemon, pcid_handle: PciFunctionHandle) -> ! {
 
                 let lba_bits = if sectors == 0 {
                     sectors = (dest[60] as u64) | ((dest[61] as u64) << 16);
+                    // Words 60/61 are a 32-bit count, but LBA28 addresses at most 2^28 sectors.
+                    // Publishing more would advertise capacity the driver cannot reach, which is
+                    // how the truncation this driver used to perform became reachable at all.
+                    if sectors > 0x1000_0000 {
+                        eprintln!(
+                            "      IDENTIFY reports {} sectors on the 28-bit LBA path, which addresses at most {}; publishing the smaller",
+                            sectors, 0x1000_0000u64
+                        );
+                        sectors = 0x1000_0000;
+                    }
                     28
                 } else {
                     48

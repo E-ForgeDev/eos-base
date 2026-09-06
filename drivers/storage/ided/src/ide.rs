@@ -179,6 +179,20 @@ impl Disk for AtaDisk {
 
     // NOTE: not async
     async fn read(&mut self, start_block: u64, buffer: &mut [u8]) -> Result<usize> {
+        // LBA28 has 28 address bits: 27:24 in the device/head register, 23:0 in the three
+        // lba_* ports. A block above that cannot be expressed at all, and quietly truncating it is
+        // exactly the defect this driver used to have. Refuse the whole request before any I/O
+        // starts, rather than transferring part of it to the wrong place.
+        if !self.lba_48 {
+            let end_block = start_block + (buffer.len() as u64).div_ceil(512);
+            if end_block > 0x1000_0000 {
+                log::error!(
+                    "IDE read chan {} dev {}: blocks {:#x}..{:#x} are past the LBA28 limit of {:#x}",
+                    self.chan_i, self.dev, start_block, end_block, 0x1000_0000u64
+                );
+                return Err(Error::new(EIO));
+            }
+        }
         let mut count = 0;
         for chunk in buffer.chunks_mut(65536) {
             let block = start_block + (count as u64) / 512;
@@ -223,9 +237,16 @@ impl Disk for AtaDisk {
                 chan.busmaster_status.write(0b110);
             }
 
-            // Select drive
-            //TODO: upper part of LBA 28
-            chan.device_select.write(0xE0 | (self.dev << 4));
+            // Select drive. In LBA28 the low nibble of this register carries address bits
+            // 27:24; the three lba_* ports below carry only 23:0. Omitting it truncated every
+            // access above 8 GiB to `block & 0xFFFFFF` -- silently, and in both directions.
+            // In LBA48 those bits travel in the high group instead, so the nibble stays zero.
+            let dev_head = if self.lba_48 {
+                0xE0 | (self.dev << 4)
+            } else {
+                0xE0 | (self.dev << 4) | ((block >> 24) as u8 & 0x0F)
+            };
+            chan.device_select.write(dev_head);
 
             if self.lba_48 {
                 // Set high sector count and LBA
@@ -320,6 +341,20 @@ impl Disk for AtaDisk {
 
     // NOTE: not async
     async fn write(&mut self, start_block: u64, buffer: &[u8]) -> Result<usize> {
+        // LBA28 has 28 address bits: 27:24 in the device/head register, 23:0 in the three
+        // lba_* ports. A block above that cannot be expressed at all, and quietly truncating it is
+        // exactly the defect this driver used to have. Refuse the whole request before any I/O
+        // starts, rather than transferring part of it to the wrong place.
+        if !self.lba_48 {
+            let end_block = start_block + (buffer.len() as u64).div_ceil(512);
+            if end_block > 0x1000_0000 {
+                log::error!(
+                    "IDE write chan {} dev {}: blocks {:#x}..{:#x} are past the LBA28 limit of {:#x}",
+                    self.chan_i, self.dev, start_block, end_block, 0x1000_0000u64
+                );
+                return Err(Error::new(EIO));
+            }
+        }
         let mut count = 0;
         for chunk in buffer.chunks(65536) {
             let block = start_block + (count as u64) / 512;
@@ -367,9 +402,16 @@ impl Disk for AtaDisk {
                 chan.buf[..chunk.len()].copy_from_slice(chunk);
             }
 
-            // Select drive
-            //TODO: upper part of LBA 28
-            chan.device_select.write(0xE0 | (self.dev << 4));
+            // Select drive. In LBA28 the low nibble of this register carries address bits
+            // 27:24; the three lba_* ports below carry only 23:0. Omitting it truncated every
+            // access above 8 GiB to `block & 0xFFFFFF` -- silently, and in both directions.
+            // In LBA48 those bits travel in the high group instead, so the nibble stays zero.
+            let dev_head = if self.lba_48 {
+                0xE0 | (self.dev << 4)
+            } else {
+                0xE0 | (self.dev << 4) | ((block >> 24) as u8 & 0x0F)
+            };
+            chan.device_select.write(dev_head);
 
             if self.lba_48 {
                 // Set high sector count and LBA
