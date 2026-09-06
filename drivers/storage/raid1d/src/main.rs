@@ -22,8 +22,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use driver_block::{Disk, DiskScheme, ExecutorTrait, TrivialExecutor};
 use syscall::error::{Error, EINVAL, EIO};
 
+mod geometry;
+use geometry::{capacity_of_active, clamp_usable, sb_offset, smallest_capacity, SB_SIZE};
+
 const MAGIC: &[u8; 8] = b"EOSRAID1";
-const SB_SIZE: u64 = 4096;
 const SB_VERSION: u32 = 2;
 
 #[derive(Clone, Debug)]
@@ -89,11 +91,6 @@ impl Superblock {
         }
         Some(sb)
     }
-}
-
-/// Superblock location: the last 4 KiB-aligned block of the device.
-fn sb_offset(dev_size: u64) -> u64 {
-    (dev_size / SB_SIZE) * SB_SIZE - SB_SIZE
 }
 
 fn read_superblock(file: &File) -> Option<(Superblock, u64)> {
@@ -292,7 +289,7 @@ fn cmd_create(a_path: &str, b_path: &str) -> Result<(), String> {
     if a_size < 2 * SB_SIZE || b_size < 2 * SB_SIZE {
         return Err("member too small".into());
     }
-    let usable = sb_offset(a_size).min(sb_offset(b_size));
+    let usable = smallest_capacity([a_size, b_size].into_iter());
     let sb = Superblock {
         array_uuid: make_uuid(),
         member_index: 0,
@@ -475,33 +472,16 @@ fn assemble() -> Option<Raid1Disk> {
         .min_by_key(|&&i| members[i].sb.member_index)
         .unwrap();
     let src_block_size = members[src_i].sb.block_size;
-    // E-OS R-F54: `usable_bytes` is a claim the superblock makes, not a measurement. Nothing
-    // compared it with the member it was read from -- `read_superblock` returns the device size
-    // and every caller dropped it -- so a superblock that overstates its member published an
-    // array larger than the disks under it. Because the superblock lives in the member's own
-    // last 4 KiB, the overstatement lands exactly on the metadata: measured in a guest, an array
-    // whose members claim their full 16 MiB (4096 more than `cmd_create` writes) is published at
-    // 16777216 bytes, and reading it at byte 16773120 returns `EOSRAID1...` -- the array serving
-    // its own superblock as data. Anything that writes at the end of a medium (a filesystem's
-    // backup superblock, a backup GPT header, `mkfs` zeroing the tail) would destroy the array's
-    // identity, and the write would be reported as a success.
-    //
-    // Bound the array by what every member actually has room for, rounded down to a whole block
-    // so the offset arithmetic downstream keeps its invariant. For an array created by
-    // `cmd_create` this is exactly the value already stored, so nothing changes.
-    let capacity = members
-        .iter()
-        .map(|m| sb_offset(m.dev_size))
-        .min()
-        .unwrap_or(0);
-    let bs = u64::from(src_block_size);
-    let usable = members[src_i].sb.usable_bytes.min(capacity / bs * bs);
-    if usable != members[src_i].sb.usable_bytes {
-        eprintln!(
-            "raid1d: superblock claims {} usable bytes but the members hold {}; using the smaller",
-            members[src_i].sb.usable_bytes, usable
-        );
-    }
+    // The bound for the rebuild copy below (E-OS R-F54, `geometry::clamp_usable`), which is a
+    // different question from the size this assembly publishes: `resync_copy` writes into a member that has not been through assembly
+    // yet, so it has to fit the smallest disk in the room, whatever that disk turns out to be.
+    // The published size is settled after the rebuilds, once it is known which members the array
+    // is actually made of.
+    let rebuild_usable = clamp_usable(
+        members[src_i].sb.usable_bytes,
+        smallest_capacity(members.iter().map(|m| m.dev_size)),
+        src_block_size,
+    );
 
     if split_brain {
         eprintln!(
@@ -532,10 +512,18 @@ fn assemble() -> Option<Raid1Disk> {
             "raid1d: member {} is {} — rebuilding from {}",
             members[i].path, reason, members[src_i].path
         );
-        match resync_copy(&members[src_i].file, &members[i].file, usable) {
+        match resync_copy(&members[src_i].file, &members[i].file, rebuild_usable) {
             Ok(()) => {
                 members[i].sb.generation = newest;
-                members[i].sb.usable_bytes = usable;
+                // E-OS R-F54(b): the array's agreed geometry, NOT the size this boot happened to
+                // clamp to. `usable_bytes` is bounded by a `min`, so a value written here can
+                // never grow back: writing a clamp driven by some other member's reported size
+                // shrinks the array permanently. Measured 2026-09-06 on the pinned image: a
+                // 16 MiB member rebuilt from a 12 MiB peer came away recording 12578816, and the
+                // next boot published 11 MiB with both disks whole again and no warning at all.
+                // Repairing a superblock that really is wrong is a separate decision, taken once
+                // for the whole array below.
+                members[i].sb.usable_bytes = members[src_i].sb.usable_bytes;
                 members[i].sb.block_size = src_block_size;
                 members[i].sb.last_full_sync = members[src_i].sb.last_full_sync;
                 if let Err(err) =
@@ -571,6 +559,36 @@ fn assemble() -> Option<Raid1Disk> {
             hex(&members[0].sb.array_uuid),
             active,
             member_count
+        );
+    }
+
+    // E-OS R-F54: `usable_bytes` is a claim the superblock makes, not a measurement. Nothing
+    // compared it with the member it was read from -- `read_superblock` returns the device size
+    // and every caller dropped it -- so a superblock that overstates its member published an
+    // array larger than the disks under it. Because the superblock lives in the member's own
+    // last 4 KiB, the overstatement lands exactly on the metadata: measured in a guest, an array
+    // whose members claim their full 16 MiB (4096 more than `cmd_create` writes) is published at
+    // 16777216 bytes, and reading it at byte 16773120 returns `EOSRAID1...` -- the array serving
+    // its own superblock as data. Anything that writes at the end of a medium (a filesystem's
+    // backup superblock, a backup GPT header, `mkfs` zeroing the tail) would destroy the array's
+    // identity, and the write would be reported as a success.
+    //
+    // Bound the array by what every member actually has room for, rounded down to a whole block
+    // so the offset arithmetic downstream keeps its invariant. For an array created by
+    // `cmd_create` this is exactly the value already stored, so nothing changes.
+    //
+    // E-OS R-F54(b): measure it here, where it is finally settled which members the array is made
+    // of, and over those members only. Taking the minimum over every member that was merely
+    // *discovered* let a disk that failed its rebuild -- excluded, with the array running degraded
+    // without it -- bound the array anyway. Measured 2026-09-06 on the pinned image: a healthy
+    // 16 MiB member whose stale 12 MiB peer failed to rebuild published 12578816 bytes and left
+    // 4 MiB of the surviving member unreachable.
+    let capacity = capacity_of_active(members.iter().map(|m| (m.dev_size, m.active)));
+    let usable = clamp_usable(members[src_i].sb.usable_bytes, capacity, src_block_size);
+    if usable != members[src_i].sb.usable_bytes {
+        eprintln!(
+            "raid1d: superblock claims {} usable bytes but the members hold {}; using the smaller",
+            members[src_i].sb.usable_bytes, usable
         );
     }
 
