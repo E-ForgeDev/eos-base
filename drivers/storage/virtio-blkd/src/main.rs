@@ -69,7 +69,10 @@ impl BlockDeviceConfig {
         T::try_from(value).unwrap()
     }
 
-    /// Returns the capacity of the block device in bytes.
+    /// Returns the capacity of the block device in **512-byte sectors**, which is the unit the
+    /// virtio-blk configuration space uses (virtio 1.2, 5.2.4) regardless of `blk_size`.
+    /// It is NOT a byte count: multiplying it by `block_size()` overstates the medium by
+    /// `blk_size / 512` on any device that reports a larger block size.
     #[inline]
     pub fn capacity(&self) -> u64 {
         self.load_config(DeviceConfigTy::Capacity)

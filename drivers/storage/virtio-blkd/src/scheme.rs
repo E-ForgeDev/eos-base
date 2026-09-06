@@ -84,13 +84,22 @@ impl<'a> VirtioDisk<'a> {
     }
 }
 
+/// The unit of `capacity` in the configuration space and of `virtio_blk_req.sector` in every
+/// request is a fixed 512 bytes (virtio 1.2, 5.2.4 and 5.2.6). The device's `blk_size` field is
+/// a hint about the optimal I/O size; `VIRTIO_BLK_F_BLK_SIZE` is not even acked here, since the
+/// transport acknowledges only `VIRTIO_F_VERSION_1`. Using `blk_size` as the unit for either
+/// number is what made a device with 4096-byte logical blocks report eight times its real size
+/// and then abort on the first read, because the block number went out as a sector number
+/// unscaled and the device rejected it.
+const VIRTIO_BLK_SECTOR_SIZE: u32 = 512;
+
 impl driver_block::Disk for VirtioDisk<'_> {
     fn block_size(&self) -> u32 {
-        self.cfg.block_size()
+        VIRTIO_BLK_SECTOR_SIZE
     }
 
     fn size(&self) -> u64 {
-        self.cfg.capacity() * u64::from(self.cfg.block_size())
+        self.cfg.capacity() * u64::from(VIRTIO_BLK_SECTOR_SIZE)
     }
 
     async fn read(&mut self, block: u64, buffer: &mut [u8]) -> syscall::Result<usize> {
