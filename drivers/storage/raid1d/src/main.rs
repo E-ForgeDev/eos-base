@@ -23,7 +23,9 @@ use driver_block::{Disk, DiskScheme, ExecutorTrait, TrivialExecutor};
 use syscall::error::{Error, EINVAL, EIO};
 
 mod geometry;
-use geometry::{capacity_of_active, clamp_usable, sb_offset, smallest_capacity, SB_SIZE};
+use geometry::{
+    capacity_of_active, clamp_usable, may_repair, sb_offset, smallest_capacity, SB_SIZE,
+};
 
 const MAGIC: &[u8; 8] = b"EOSRAID1";
 const SB_VERSION: u32 = 2;
@@ -592,6 +594,30 @@ fn assemble() -> Option<Raid1Disk> {
         );
     }
 
+    // E-OS R-F54(a): the clamp above protects the running array, but until now nothing corrected
+    // the disk. `usable_bytes` was assigned in exactly one place -- the rebuild path -- so an array
+    // that needs no rebuild wrote the inflated claim straight back on every assembly and warned
+    // about it forever. Measured 2026-09-06 on the pinned image, two boots with the R-F54 fixture:
+    // generation 1 -> 2 -> 3 and last_full_sync with it, proving the superblock was rewritten both
+    // times, with usable_bytes still 16777216 after each. Repair it instead, once.
+    //
+    // `may_repair` decides when that is safe; the short version is that a `min` cannot be undone,
+    // so the value is only written when the shortfall is the superblock's and not one disk's --
+    // see the function's own note, and R-F54(b) for the measurement of what happens otherwise.
+    let repair = may_repair(
+        complete,
+        members[src_i].sb.usable_bytes,
+        usable,
+        capacity,
+        members.iter().map(|m| (m.dev_size, m.active)),
+    );
+    if repair {
+        eprintln!(
+            "raid1d: repairing the geometry recorded on every member: {} -> {} usable bytes",
+            members[src_i].sb.usable_bytes, usable
+        );
+    }
+
     // Bump generation on active members so a member dropping out next is
     // detectable as stale. On a complete assembly also advance last_full_sync,
     // marking this generation as a clean common sync point.
@@ -601,6 +627,9 @@ fn assemble() -> Option<Raid1Disk> {
             m.sb.generation = new_gen;
             if complete {
                 m.sb.last_full_sync = new_gen;
+            }
+            if repair {
+                m.sb.usable_bytes = usable;
             }
             if let Err(err) = write_superblock(&m.file, m.dev_size, &m.sb) {
                 eprintln!("raid1d: generation bump failed on {}: {}", m.path, err);

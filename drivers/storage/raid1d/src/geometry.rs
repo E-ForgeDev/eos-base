@@ -1,4 +1,4 @@
-//! Array geometry: how big the mirror is.
+//! Array geometry: how big the mirror is, and when that answer may be written to disk.
 //!
 //! Everything here is arithmetic over `u64`s with no Redox dependencies, deliberately: this is
 //! the part of `raid1d` that decides how many bytes of each member a filesystem may address, and
@@ -64,6 +64,37 @@ pub fn clamp_usable(claimed: u64, capacity: u64, block_size: u32) -> u64 {
     claimed.min(capacity / bs * bs)
 }
 
+/// Whether the clamped size may be written back into the members' superblocks.
+///
+/// Publishing a clamped size protects the running array; *writing it down* changes the array
+/// forever, because `usable_bytes` is bounded by a `min` and so can only ever ratchet down. The
+/// two questions are therefore separate, and this one is answered conservatively. All three must
+/// hold:
+///
+/// * `complete` — every member of the array is present and active, so the capacity was measured
+///   over the whole array and not over the survivors of one bad boot;
+/// * `usable < claimed` — there is something to repair. This also makes the repair idempotent:
+///   the boot after one finds `usable == claimed` and writes nothing;
+/// * every active member reports the same capacity — the shortfall is then a property of the
+///   superblock, which is what `R-F54` found, rather than of one outlier disk. A member that
+///   reports less than its peers — a driver mis-reporting its size, or a disk physically replaced
+///   by a smaller one — fails this test: the array is still clamped for the boot and the mismatch
+///   is still logged, but nothing is written down. Shrinking an array permanently on one disk's
+///   word is the failure this guards against, and that case wants a human.
+pub fn may_repair(
+    complete: bool,
+    claimed: u64,
+    usable: u64,
+    capacity: u64,
+    members: impl Iterator<Item = (u64, bool)>,
+) -> bool {
+    complete
+        && usable < claimed
+        && members
+            .filter(|&(_, active)| active)
+            .all(|(size, _)| sb_offset(size) == capacity)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,11 +140,11 @@ mod tests {
     }
 
     /// `R-F54`, the property the original fix was checked against and which must stay true: an
-    /// array `cmd_create` made is never shrunk.
+    /// array `cmd_create` made is never shrunk, and — new with the write-back — never rewritten.
     /// `cmd_create` writes `usable = min(sb_offset(a), sb_offset(b))` (main.rs:295) and the clamp
     /// recomputes the same expression, so every honest pair must come back untouched.
     #[test]
-    fn a_healthy_array_never_shrinks() {
+    fn a_healthy_array_never_shrinks_and_is_never_rewritten() {
         let sizes = dev_sizes();
         let mut pairs = 0u64;
         let mut superblocks = 0u64;
@@ -136,6 +167,11 @@ mod tests {
                         "healthy pair ({}, {}) at block_size {} shrank {} -> {}",
                         a, b, bs, honest, usable
                     );
+                    assert!(
+                        !may_repair(true, honest, usable, capacity, members.into_iter()),
+                        "healthy pair ({}, {}) at block_size {} would rewrite its superblock",
+                        a, b, bs
+                    );
                 }
             }
         }
@@ -155,6 +191,25 @@ mod tests {
         assert_eq!(clamp_usable(CLAIMED_16, capacity, 512), HELD_16);
     }
 
+    /// `R-F54(a)`. The measured fixture: two 16 MiB members, both claiming 16 777 216, array
+    /// complete. The shortfall is the superblock's — both disks agree on what they hold — so it
+    /// may be written back, and the boot after that has nothing left to do.
+    #[test]
+    fn the_lying_superblock_of_a_complete_array_is_repaired_once() {
+        let members = [(16 * MIB, true), (16 * MIB, true)];
+        let capacity = capacity_of_active(members.into_iter());
+        let usable = clamp_usable(CLAIMED_16, capacity, 512);
+        assert_eq!(usable, HELD_16);
+        assert!(
+            may_repair(true, CLAIMED_16, usable, capacity, members.into_iter()),
+            "the array that R-F54 measured must be repaired, not re-diagnosed forever"
+        );
+        let again = clamp_usable(usable, capacity, 512);
+        assert!(
+            !may_repair(true, usable, again, capacity, members.into_iter()),
+            "the repair must be idempotent"
+        );
+    }
 
     /// `R-F54(b)`, first half. The measured case: a 16 MiB member survives, its stale 12 MiB peer
     /// fails to rebuild and is excluded. The array is the surviving member, and its size is too.
@@ -172,7 +227,33 @@ mod tests {
         assert_eq!(smallest_capacity([16 * MIB, 12 * MIB].into_iter()), HELD_12);
     }
 
+    /// `R-F54(b)`, second half. The measured case: a full-size member rebuilt from a smaller peer.
+    /// The boot is still clamped — that is the safe answer for this boot — but a `min` cannot be
+    /// undone, so nothing is written down while the members disagree about what they hold.
+    #[test]
+    fn a_disagreeing_member_is_never_written_down() {
+        let members = [(16 * MIB, true), (12 * MIB, true)];
+        let capacity = capacity_of_active(members.into_iter());
+        let usable = clamp_usable(HELD_16, capacity, 512);
+        assert_eq!(usable, HELD_12, "the running array must still be clamped, for safety");
+        assert!(
+            !may_repair(true, HELD_16, usable, capacity, members.into_iter()),
+            "a clamp driven by one disagreeing member must never reach a disk"
+        );
+    }
 
+    /// A degraded array measured its capacity over fewer disks than the array has, so whatever it
+    /// came up with stays in memory.
+    #[test]
+    fn a_degraded_array_is_never_written_down() {
+        let members = [(16 * MIB, true), (12 * MIB, false)];
+        let capacity = capacity_of_active(members.into_iter());
+        let usable = clamp_usable(CLAIMED_16, capacity, 512);
+        assert!(
+            !may_repair(false, CLAIMED_16, usable, capacity, members.into_iter()),
+            "a degraded array must not rewrite the geometry of the array it is only part of"
+        );
+    }
 
     /// The clamp rounds down to a whole block; the rest of the daemon's offset arithmetic assumes
     /// a block multiple.
