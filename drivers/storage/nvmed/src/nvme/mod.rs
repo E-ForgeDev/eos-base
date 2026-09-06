@@ -10,7 +10,7 @@ use pcid_interface::irq_helpers::InterruptVector;
 
 use common::io::{Io, Mmio};
 use common::timeout::Timeout;
-use syscall::error::{Error, Result, EIO};
+use syscall::error::{Error, Result, EINVAL, EIO};
 
 use common::dma::Dma;
 
@@ -494,7 +494,7 @@ impl Nvme {
 
         let block_size = namespace.block_size as usize;
 
-        for chunk in buf.chunks_mut(/* TODO: buf len */ 8192) {
+        for chunk in buf.chunks_mut(chunk_len(block_size)?) {
             let blocks = (chunk.len() + block_size - 1) / block_size;
 
             assert!(blocks > 0);
@@ -522,7 +522,7 @@ impl Nvme {
 
         let block_size = namespace.block_size as usize;
 
-        for chunk in buf.chunks(/* TODO: buf len */ 8192) {
+        for chunk in buf.chunks(chunk_len(block_size)?) {
             let blocks = (chunk.len() + block_size - 1) / block_size;
 
             assert!(blocks > 0);
@@ -538,4 +538,30 @@ impl Nvme {
 
         Ok(buf.len())
     }
+}
+
+/// The bounce buffer in [`ThreadCtxt`] is 2 MiB.
+const BOUNCE_BUFFER_LEN: usize = 512 * 4096;
+
+/// The transfer size this driver has always aimed at. It is not a device limit -- the bounce
+/// buffer is 2 MiB -- so keeping it means every namespace whose block divides it (512, 4096 and
+/// 8192) issues exactly the commands it issued before.
+const TARGET_CHUNK_LEN: usize = 8192;
+
+/// How much of the caller's buffer one command may carry: a WHOLE number of blocks.
+///
+/// The loops below compute `blocks` by rounding the chunk up to a block and then advance the LBA
+/// by that many, so a chunk that is not a whole number of blocks makes every later chunk address
+/// the wrong LBA. On a namespace whose block is larger than the chunk it is worse than that:
+/// every 8 KiB chunk starts a fresh LBA and receives that LBA's first 8 KiB, so a 32 KiB read of
+/// a 16 KiB-block namespace returns the heads of four consecutive blocks instead of two whole
+/// ones -- and reports `Ok(buf.len())`.
+fn chunk_len(block_size: usize) -> Result<usize> {
+    if block_size == 0 || block_size > BOUNCE_BUFFER_LEN {
+        // A block that does not fit in the bounce buffer cannot be transferred at all. Saying so
+        // is better than copying a prefix and calling it a success.
+        return Err(Error::new(EINVAL));
+    }
+    let blocks = TARGET_CHUNK_LEN.div_ceil(block_size).min(0x1_0000);
+    Ok(blocks * block_size)
 }
