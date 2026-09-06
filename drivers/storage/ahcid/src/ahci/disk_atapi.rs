@@ -114,7 +114,12 @@ impl Disk for DiskATAPI {
                 );
             }
 
-            sector += blk_len;
+            // `sector` counts BLOCKS, not bytes: read10_cmd takes `block + sector` and the copy
+            // target is `buffer + sector * blk_len`. Advancing it by the block size instead of by
+            // the number of blocks just transferred made it 2048 after one pass where it should be
+            // 64, and the next evaluation of the loop condition subtracted with overflow, aborting
+            // the whole driver.
+            sector += buf_len;
         }
         if sector < sectors {
             let cmd = read10_cmd(block as u32 + sector, (sectors - sector) as u16);
