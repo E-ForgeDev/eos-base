@@ -474,8 +474,34 @@ fn assemble() -> Option<Raid1Disk> {
         .iter()
         .min_by_key(|&&i| members[i].sb.member_index)
         .unwrap();
-    let usable = members[src_i].sb.usable_bytes;
     let src_block_size = members[src_i].sb.block_size;
+    // E-OS R-F54: `usable_bytes` is a claim the superblock makes, not a measurement. Nothing
+    // compared it with the member it was read from -- `read_superblock` returns the device size
+    // and every caller dropped it -- so a superblock that overstates its member published an
+    // array larger than the disks under it. Because the superblock lives in the member's own
+    // last 4 KiB, the overstatement lands exactly on the metadata: measured in a guest, an array
+    // whose members claim their full 16 MiB (4096 more than `cmd_create` writes) is published at
+    // 16777216 bytes, and reading it at byte 16773120 returns `EOSRAID1...` -- the array serving
+    // its own superblock as data. Anything that writes at the end of a medium (a filesystem's
+    // backup superblock, a backup GPT header, `mkfs` zeroing the tail) would destroy the array's
+    // identity, and the write would be reported as a success.
+    //
+    // Bound the array by what every member actually has room for, rounded down to a whole block
+    // so the offset arithmetic downstream keeps its invariant. For an array created by
+    // `cmd_create` this is exactly the value already stored, so nothing changes.
+    let capacity = members
+        .iter()
+        .map(|m| sb_offset(m.dev_size))
+        .min()
+        .unwrap_or(0);
+    let bs = u64::from(src_block_size);
+    let usable = members[src_i].sb.usable_bytes.min(capacity / bs * bs);
+    if usable != members[src_i].sb.usable_bytes {
+        eprintln!(
+            "raid1d: superblock claims {} usable bytes but the members hold {}; using the smaller",
+            members[src_i].sb.usable_bytes, usable
+        );
+    }
 
     if split_brain {
         eprintln!(
