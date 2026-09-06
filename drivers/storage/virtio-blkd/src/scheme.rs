@@ -84,18 +84,28 @@ impl<'a> VirtioDisk<'a> {
     }
 }
 
-/// The unit of `capacity` in the configuration space and of `virtio_blk_req.sector` in every
-/// request is a fixed 512 bytes (virtio 1.2, 5.2.4 and 5.2.6). The device's `blk_size` field is
-/// a hint about the optimal I/O size; `VIRTIO_BLK_F_BLK_SIZE` is not even acked here, since the
-/// transport acknowledges only `VIRTIO_F_VERSION_1`. Using `blk_size` as the unit for either
-/// number is what made a device with 4096-byte logical blocks report eight times its real size
-/// and then abort on the first read, because the block number went out as a sector number
-/// unscaled and the device rejected it.
+/// `capacity` in the configuration space and `virtio_blk_req.sector` in every request are both
+/// counted in a fixed 512 bytes (virtio 1.2, 5.2.4 and 5.2.6). `blk_size` is a separate thing:
+/// the device's logical block size, which a host like QEMU ENFORCES on every request -- one
+/// whose length is not a whole number of logical blocks is failed with an I/O error. So the two
+/// units have to be kept apart rather than conflated: `driver_block` addresses this disk in
+/// `blk_size` blocks (that keeps every request a whole, aligned logical block), the medium's
+/// size comes from `capacity` in 512-byte sectors, and the block number is SCALED on its way
+/// out to become a sector number.
 const VIRTIO_BLK_SECTOR_SIZE: u32 = 512;
+
+impl VirtioDisk<'_> {
+    /// How many 512-byte sectors one `block_size()` block spans. At least one: a device that
+    /// reports something smaller than the protocol's own sector cannot be addressed in units
+    /// smaller than it.
+    fn sectors_per_block(&self) -> u64 {
+        u64::from(self.cfg.block_size() / VIRTIO_BLK_SECTOR_SIZE).max(1)
+    }
+}
 
 impl driver_block::Disk for VirtioDisk<'_> {
     fn block_size(&self) -> u32 {
-        VIRTIO_BLK_SECTOR_SIZE
+        self.cfg.block_size().max(VIRTIO_BLK_SECTOR_SIZE)
     }
 
     fn size(&self) -> u64 {
@@ -103,10 +113,12 @@ impl driver_block::Disk for VirtioDisk<'_> {
     }
 
     async fn read(&mut self, block: u64, buffer: &mut [u8]) -> syscall::Result<usize> {
-        Ok(self.queue.read(block, buffer).await)
+        let sector = block * self.sectors_per_block();
+        Ok(self.queue.read(sector, buffer).await)
     }
 
     async fn write(&mut self, block: u64, buffer: &[u8]) -> syscall::Result<usize> {
-        Ok(self.queue.write(block, buffer).await)
+        let sector = block * self.sectors_per_block();
+        Ok(self.queue.write(sector, buffer).await)
     }
 }
