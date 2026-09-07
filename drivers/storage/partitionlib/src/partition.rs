@@ -36,6 +36,13 @@ fn get_gpt_partitions<D: Read + Seek>(
             |btree| {
                 btree
                     .into_iter()
+                    // UEFI 2.10 s5.3.3: an entry whose PartitionTypeGUID is zero is unused, and
+                    // `is_used` is exactly that test. The `gpt` crate only skips entries that are
+                    // zero from end to end, so an entry a tool marked unused the way the spec
+                    // prescribes -- by clearing its type GUID alone -- arrives here intact and,
+                    // without this filter, is published as a partition over blocks its owner
+                    // has released.
+                    .filter(|(_, part)| part.is_used())
                     .map(|(_, part)| Partition {
                         flags: Some(part.flags),
                         size: part.last_lba - part.first_lba + 1,
