@@ -223,6 +223,23 @@ impl<T: Disk> DiskWrapper<T> {
         self.disk.size()
     }
 
+    /// The block size as a divisor, refused when the device reports 0.
+    ///
+    /// A zero arrives unvalidated from the media this daemon serves -- `ahcid` reads the ATAPI
+    /// READ CAPACITY field straight out of a zeroed DMA buffer, `usbscsid` passes the mode-sense
+    /// block length through from a field initialised to 0 -- and every whole-disk path below
+    /// divides or takes a remainder by it. Each would panic the daemon, and every disk it serves
+    /// with it, on the first access to `disk:N`. `pt` already refuses to parse such a disk; this
+    /// refuses to serve it, with EINVAL, wherever `DiskWrapper` or `fstat` makes the divisor --
+    /// `blocks_available`'s whole-disk arm, `read`, `write` and `st_blocks`. The free function
+    /// `offset_to_block` keeps making its own divisor and carries the same guard.
+    fn block_size_nonzero(&self) -> syscall::Result<u64> {
+        match self.disk.block_size() {
+            0 => Err(syscall::Error::new(EINVAL)),
+            n => Ok(u64::from(n)),
+        }
+    }
+
     /// Blocks left from `block` to the end of the device, or of the partition when one is
     /// addressed. `Disk::size()` is in BYTES, `Partition::size` in blocks.
     fn blocks_available(&self, part_num: Option<usize>, block: u64) -> syscall::Result<u64> {
@@ -242,7 +259,7 @@ impl<T: Disk> DiskWrapper<T> {
                 Ok(part.size - block)
             }
             None => {
-                let blocks = self.disk.size() / u64::from(self.disk.block_size());
+                let blocks = self.disk.size() / self.block_size_nonzero()?;
                 Ok(blocks.saturating_sub(block))
             }
         }
@@ -270,7 +287,7 @@ impl<T: Disk> DiskWrapper<T> {
         block: u64,
         buf: &mut [u8],
     ) -> syscall::Result<usize> {
-        let block_size = u64::from(self.disk.block_size());
+        let block_size = self.block_size_nonzero()?;
         if buf.len() as u64 % block_size != 0 {
             return Err(Error::new(EINVAL));
         }
@@ -311,7 +328,7 @@ impl<T: Disk> DiskWrapper<T> {
         block: u64,
         buf: &[u8],
     ) -> syscall::Result<usize> {
-        let block_size = u64::from(self.disk.block_size());
+        let block_size = self.block_size_nonzero()?;
         if buf.len() as u64 % block_size != 0 {
             return Err(Error::new(EINVAL));
         }
@@ -352,6 +369,10 @@ impl<T: Disk> DiskWrapper<T> {
 /// already required to be a whole number of blocks a few lines down in `DiskWrapper`; an offset
 /// that is not on a boundary now gets the same answer instead of quietly wrong bytes.
 fn offset_to_block(offset: u64, block_size: u32) -> Result<u64> {
+    // A zero block size is refused before the remainder is taken (see `block_size_nonzero`).
+    if block_size == 0 {
+        return Err(Error::new(EINVAL));
+    }
     let block_size = u64::from(block_size);
     if offset % block_size != 0 {
         return Err(Error::new(EINVAL));
@@ -638,7 +659,7 @@ impl<T: Disk> SchemeAsync for DiskSchemeInner<T> {
             Handle::Disk(number) => {
                 let disk = self.disks.get_mut(&number).ok_or(Error::new(EBADF))?;
                 stat.st_mode = MODE_FILE;
-                stat.st_blocks = disk.disk().size() / u64::from(disk.block_size());
+                stat.st_blocks = disk.disk().size() / disk.block_size_nonzero()?;
                 stat.st_blksize = disk.block_size();
                 stat.st_size = disk.size();
                 Ok(())
@@ -766,7 +787,7 @@ impl<D: Disk> DiskSchemeInner<D> {
 
 #[cfg(test)]
 mod block_size_tests {
-    use super::{Disk, DiskWrapper, TrivialExecutor};
+    use super::{Disk, DiskWrapper, ExecutorTrait, TrivialExecutor};
     use std::sync::{Mutex, Once};
 
     /// A disk of `size` bytes with a given block size, holding one ordinary MBR: a single bootable
@@ -813,9 +834,17 @@ mod block_size_tests {
 
     /// The whole point of the change is the log line, and this crate installs no logger -- so the
     /// tests install one. `log::set_logger` is process-global and tests share the process, so it is
-    /// installed once and every record is kept; assertions pick theirs out by the block size in it.
+    /// installed once and every record is kept, tagged with the thread that logged it; assertions
+    /// pick out their own thread's records for the block size in question. libtest runs every
+    /// test on a thread of its own, with `--test-threads=1` too, so the tag is the whole fix:
+    /// without it two tests log for block size 0, and the second record landed in the first
+    /// test's assertion on every serial run and about half the parallel ones. (A "clear this
+    /// thread's records before each probe" step that was here briefly did nothing for that and
+    /// made `mbr_at_512_and_4096_is_published_silently` vacuous -- the 4096 probe wiped the 512
+    /// record before it was asserted empty. A reviewer's mutation showed it.)
     struct Capture;
-    static RECORDS: Mutex<Vec<(log::Level, String)>> = Mutex::new(Vec::new());
+    static RECORDS: Mutex<Vec<(std::thread::ThreadId, log::Level, String)>> =
+        Mutex::new(Vec::new());
     static INSTALL: Once = Once::new();
 
     impl log::Log for Capture {
@@ -823,22 +852,24 @@ mod block_size_tests {
             true
         }
         fn log(&self, record: &log::Record) {
-            RECORDS
-                .lock()
-                .unwrap()
-                .push((record.level(), record.args().to_string()));
+            RECORDS.lock().unwrap().push((
+                std::thread::current().id(),
+                record.level(),
+                record.args().to_string(),
+            ));
         }
         fn flush(&self) {}
     }
 
     fn logged_for(block_size: u32) -> Vec<log::Level> {
         let needle = format!("block size {block_size} ");
+        let me = std::thread::current().id();
         RECORDS
             .lock()
             .unwrap()
             .iter()
-            .filter(|(_, m)| m.contains(&needle))
-            .map(|(l, _)| *l)
+            .filter(|(t, _, m)| *t == me && m.contains(&needle))
+            .map(|(_, l, _)| *l)
             .collect()
     }
 
@@ -893,5 +924,44 @@ mod block_size_tests {
             assert_eq!(published(bs), None, "block size {bs}");
             assert_eq!(logged_for(bs), vec![log::Level::Warn], "block size {bs}");
         }
+    }
+
+    /// The refusal in `pt` covered only the partition probe: a device reporting block size 0
+    /// still listed as `disk:N`, and the first read, write or fstat of it divided by zero and
+    /// took the daemon down. Now every whole-disk path answers EINVAL through the constructor
+    /// the daemons call.
+    #[test]
+    fn zero_block_size_is_einval_on_every_whole_disk_path() {
+        let ex = TrivialExecutor;
+        let mut w = DiskWrapper::new(MemDisk::with_mbr(4 * 1024 * 1024, 0), &ex);
+        let mut buf = [0u8; 512];
+        assert_eq!(
+            ex.block_on(w.read(None, 0, &mut buf)),
+            Err(syscall::Error::new(super::EINVAL))
+        );
+        assert_eq!(
+            ex.block_on(w.write(None, 0, &buf)),
+            Err(syscall::Error::new(super::EINVAL))
+        );
+        assert_eq!(
+            super::offset_to_block(0, 0),
+            Err(syscall::Error::new(super::EINVAL))
+        );
+        assert_eq!(
+            w.block_size_nonzero(),
+            Err(syscall::Error::new(super::EINVAL))
+        );
+    }
+
+    /// Control: a real block size is untouched by the guard.
+    #[test]
+    fn nonzero_block_size_still_reads() {
+        let ex = TrivialExecutor;
+        let mut w = DiskWrapper::new(MemDisk::with_mbr(4 * 1024 * 1024, 512), &ex);
+        let mut buf = [0u8; 512];
+        assert_eq!(ex.block_on(w.read(None, 0, &mut buf)), Ok(512));
+        assert_eq!(&buf[510..], &[0x55, 0xAA]);
+        assert_eq!(ex.block_on(w.write(None, 1, &buf)), Ok(512));
+        assert_eq!(super::offset_to_block(1024, 512), Ok(2));
     }
 }
