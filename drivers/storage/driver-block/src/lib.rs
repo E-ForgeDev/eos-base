@@ -230,7 +230,9 @@ impl<T: Disk> DiskWrapper<T> {
     /// block length through from a field initialised to 0 -- and every whole-disk path below
     /// divides or takes a remainder by it. Each would panic the daemon, and every disk it serves
     /// with it, on the first access to `disk:N`. `pt` already refuses to parse such a disk; this
-    /// refuses to serve it, with EINVAL, at the one place the divisor is made.
+    /// refuses to serve it, with EINVAL, wherever `DiskWrapper` or `fstat` makes the divisor --
+    /// `blocks_available`'s whole-disk arm, `read`, `write` and `st_blocks`. The free function
+    /// `offset_to_block` keeps making its own divisor and carries the same guard.
     fn block_size_nonzero(&self) -> syscall::Result<u64> {
         match self.disk.block_size() {
             0 => Err(syscall::Error::new(EINVAL)),
@@ -832,9 +834,14 @@ mod block_size_tests {
 
     /// The whole point of the change is the log line, and this crate installs no logger -- so the
     /// tests install one. `log::set_logger` is process-global and tests share the process, so it is
-    /// installed once and every record is kept; assertions pick theirs out by the block size in it.
+    /// installed once and every record is kept, tagged with the thread that logged it; assertions
+    /// pick out their own thread's records for the block size in question, and every probe
+    /// starts by dropping its thread's earlier records. Without both the suite was
+    /// order-dependent: two tests log for block size 0, and the second record landed in the
+    /// first test's assertion on every serial run and about half the parallel ones.
     struct Capture;
-    static RECORDS: Mutex<Vec<(log::Level, String)>> = Mutex::new(Vec::new());
+    static RECORDS: Mutex<Vec<(std::thread::ThreadId, log::Level, String)>> =
+        Mutex::new(Vec::new());
     static INSTALL: Once = Once::new();
 
     impl log::Log for Capture {
@@ -842,22 +849,24 @@ mod block_size_tests {
             true
         }
         fn log(&self, record: &log::Record) {
-            RECORDS
-                .lock()
-                .unwrap()
-                .push((record.level(), record.args().to_string()));
+            RECORDS.lock().unwrap().push((
+                std::thread::current().id(),
+                record.level(),
+                record.args().to_string(),
+            ));
         }
         fn flush(&self) {}
     }
 
     fn logged_for(block_size: u32) -> Vec<log::Level> {
         let needle = format!("block size {block_size} ");
+        let me = std::thread::current().id();
         RECORDS
             .lock()
             .unwrap()
             .iter()
-            .filter(|(_, m)| m.contains(&needle))
-            .map(|(l, _)| *l)
+            .filter(|(t, _, m)| *t == me && m.contains(&needle))
+            .map(|(_, l, _)| *l)
             .collect()
     }
 
@@ -866,6 +875,10 @@ mod block_size_tests {
             log::set_logger(&Capture).unwrap();
             log::set_max_level(log::LevelFilter::Trace);
         });
+        // Start every probe with a clean slate for THIS thread: with `--test-threads=1` all tests
+        // share one thread, and a record left by the previous test would otherwise be counted here.
+        let me = std::thread::current().id();
+        RECORDS.lock().unwrap().retain(|(t, _, _)| *t != me);
         let mut disk = MemDisk::with_mbr(4 * 1024 * 1024, block_size);
         DiskWrapper::pt(&mut disk, &TrivialExecutor).map(|pt| {
             pt.partitions
