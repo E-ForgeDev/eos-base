@@ -962,6 +962,7 @@ mod block_size_tests {
         let mut buf = [0u8; 512];
         assert_eq!(ex.block_on(w.read(None, 0, &mut buf)), Ok(512));
         assert_eq!(&buf[510..], &[0x55, 0xAA]);
+        assert_eq!(ex.block_on(w.write(None, 1, &buf)), Ok(512));
         assert_eq!(super::offset_to_block(1024, 512), Ok(2));
     }
 }
