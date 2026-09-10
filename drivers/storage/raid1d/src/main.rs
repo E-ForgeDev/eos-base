@@ -684,6 +684,16 @@ fn main() {
 }
 
 fn daemon_main(daemon: daemon::Daemon) -> ! {
+    // Every log line this daemon and `driver-block` emit was computed and dropped: no logger was
+    // ever installed here. Measured 2026-09-10 (E-OS R-F53): the block-size refusal in
+    // `DiskWrapper::pt` says WHY a disk gets no partition table, and in this daemon nobody heard it.
+    common::setup_logging(
+        "disk",
+        "raid",
+        "raid1d",
+        common::output_level(),
+        common::file_level(),
+    );
     let Some(disk) = assemble() else {
         // No array on this machine: report readiness and bow out quietly,
         // exactly like lived does without a live disk.

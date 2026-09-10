@@ -15,6 +15,16 @@ fn main() {
     daemon::Daemon::new(daemon);
 }
 fn daemon(daemon: daemon::Daemon) -> ! {
+    // Every log line this daemon and `driver-block` emit was computed and dropped: no logger was
+    // ever installed here. Measured 2026-09-10 (E-OS R-F53): the block-size refusal in
+    // `DiskWrapper::pt` says WHY a disk gets no partition table, and in this daemon nobody heard it.
+    common::setup_logging(
+        "disk",
+        "usb",
+        "usbscsid",
+        common::output_level(),
+        common::file_level(),
+    );
     let mut args = env::args().skip(1);
 
     const USAGE: &'static str = "usbscsid <scheme> <port> <protocol>";
