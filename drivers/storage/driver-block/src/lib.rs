@@ -120,14 +120,15 @@ impl<T: Disk> DiskWrapper<T> {
             512 => LogicalBlockSize::Lb512,
             4096 => LogicalBlockSize::Lb4096,
             // Below, `Device::read` divides the disk size by the block size, and `block_read`
-            // slices a fixed [u8; 4096] to it: zero and anything above 4096 cannot be read at all,
-            // and reaching either would panic before the first byte. No block device reports a
-            // size under 512 either; such a value is a lie or a bug, and belongs here, not with
-            // the sizes that merely lack a reader.
+            // slices a fixed [u8; 4096] to it: zero and anything above 4096 cannot be read here,
+            // and reaching either would panic before the first byte. 1..=511 CAN be read that way
+            // (the withdrawn eos-base!18 did, and published a table at block size 1), but no block
+            // device reports such a size; a value like that is a lie or a bug and is refused as
+            // one, rather than treated as a medium that merely lacks a reader.
             other @ (0..=511 | 4097..=u32::MAX) => {
                 log::error!(
-                    "block size {other} is outside the 512..=4096 this daemon can read; \
-                     the partition table of this disk cannot be read"
+                    "block size {other} is not one a block device reports (512..=4096); \
+                     no partition table is read from this disk"
                 );
                 return None;
             }
@@ -766,6 +767,7 @@ impl<D: Disk> DiskSchemeInner<D> {
 #[cfg(test)]
 mod block_size_tests {
     use super::{Disk, DiskWrapper, TrivialExecutor};
+    use std::sync::{Mutex, Once};
 
     /// A disk of `size` bytes with a given block size, holding one ordinary MBR: a single bootable
     /// 0x83 entry at LBA 512, 512 blocks long. No GPT is ever written, so at 512 and 4096 the GPT
@@ -809,7 +811,42 @@ mod block_size_tests {
         }
     }
 
+    /// The whole point of the change is the log line, and this crate installs no logger -- so the
+    /// tests install one. `log::set_logger` is process-global and tests share the process, so it is
+    /// installed once and every record is kept; assertions pick theirs out by the block size in it.
+    struct Capture;
+    static RECORDS: Mutex<Vec<(log::Level, String)>> = Mutex::new(Vec::new());
+    static INSTALL: Once = Once::new();
+
+    impl log::Log for Capture {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record) {
+            RECORDS
+                .lock()
+                .unwrap()
+                .push((record.level(), record.args().to_string()));
+        }
+        fn flush(&self) {}
+    }
+
+    fn logged_for(block_size: u32) -> Vec<log::Level> {
+        let needle = format!("block size {block_size} ");
+        RECORDS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, m)| m.contains(&needle))
+            .map(|(l, _)| *l)
+            .collect()
+    }
+
     fn published(block_size: u32) -> Option<Vec<(u64, u64)>> {
+        INSTALL.call_once(|| {
+            log::set_logger(&Capture).unwrap();
+            log::set_max_level(log::LevelFilter::Trace);
+        });
         let mut disk = MemDisk::with_mbr(4 * 1024 * 1024, block_size);
         DiskWrapper::pt(&mut disk, &TrivialExecutor).map(|pt| {
             pt.partitions
@@ -819,27 +856,42 @@ mod block_size_tests {
         })
     }
 
-    /// The two sizes that always worked still work, unchanged.
+    /// The two sizes that always worked still work, unchanged, and say nothing.
     #[test]
-    fn mbr_at_512_and_4096_is_published() {
+    fn mbr_at_512_and_4096_is_published_silently() {
         assert_eq!(published(512), Some(vec![(512, 512)]));
         assert_eq!(published(4096), Some(vec![(512, 512)]));
+        assert!(logged_for(512).is_empty());
+        assert!(logged_for(4096).is_empty());
     }
 
-    /// A zero block size must be refused before anything divides by it. This is the case the
-    /// withdrawn MBR-only path got wrong: it reached `Device::read` and panicked.
+    /// A zero block size must be refused before anything divides by it -- the case the withdrawn
+    /// MBR-only path got wrong, where it reached `Device::read` and panicked -- and refused through
+    /// the constructor the daemons actually call, not only through `pt`.
     #[test]
     fn zero_block_size_is_refused_not_divided_by() {
         assert_eq!(published(0), None);
+        assert_eq!(logged_for(0), vec![log::Level::Error]);
+        let wrapper = DiskWrapper::new(MemDisk::with_mbr(4 * 1024 * 1024, 0), &TrivialExecutor);
+        assert!(wrapper.pt.is_none());
     }
 
-    /// Nothing outside 512..=4096 can be read here; nothing inside it but 512 and 4096 is
-    /// published, because an MBR's units on such media are ambiguous (R-F53). The log line that
-    /// says which is which is not observable from a test -- this crate installs no logger.
+    /// Sizes no device reports, and sizes above the scratch buffer, are refused as errors.
     #[test]
-    fn other_block_sizes_return_none_without_panicking() {
-        for bs in [1, 511, 513, 1024, 2048, 4095, 4097, 8192, u32::MAX] {
+    fn impossible_block_sizes_are_refused_as_errors() {
+        for bs in [1, 511, 4097, 8192, u32::MAX] {
             assert_eq!(published(bs), None, "block size {bs}");
+            assert_eq!(logged_for(bs), vec![log::Level::Error], "block size {bs}");
+        }
+    }
+
+    /// Sizes a medium can report but no reader can interpret unambiguously are refused with a
+    /// warning that names the decision (R-F53), not an error.
+    #[test]
+    fn unusual_but_possible_block_sizes_are_refused_with_a_warning() {
+        for bs in [513, 1024, 2048, 4095] {
+            assert_eq!(published(bs), None, "block size {bs}");
+            assert_eq!(logged_for(bs), vec![log::Level::Warn], "block size {bs}");
         }
     }
 }
