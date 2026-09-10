@@ -104,10 +104,38 @@ pub struct DiskWrapper<T> {
 
 impl<T: Disk> DiskWrapper<T> {
     pub fn pt(disk: &mut T, executor: &impl ExecutorTrait) -> Option<PartitionTable> {
+        // R-F53. Only 512 and 4096 have a `LogicalBlockSize`, so only they can be searched for a
+        // GPT header. Every other size took a bare `_ => return None`, which the consumers of `pt`
+        // read as "this medium has no partition table" -- indistinguishable from an unpartitioned
+        // disk, and silent about why. It still returns `None`; now it says why, and by which of two
+        // different reasons.
+        //
+        // Reading the MBR for those sizes instead was tried and withdrawn. An MBR needs no block
+        // size to READ, but it needs one to INTERPRET, and on the one 2048-byte medium that is
+        // actually common -- a hybrid optical image -- the entries are authored in 512-byte units.
+        // Published in device blocks they would name a partition four times off the mark, and every
+        // read of it would succeed with the wrong bytes. Whether such media should publish anything
+        // is a behaviour decision recorded in R-F53, not taken here.
         let bs = match disk.block_size() {
             512 => LogicalBlockSize::Lb512,
             4096 => LogicalBlockSize::Lb4096,
-            _ => return None,
+            // Below, `Device::read` divides the disk size by the block size, and `block_read`
+            // slices a fixed [u8; 4096] to it: zero and anything above 4096 cannot be read at all,
+            // and reaching either would panic before the first byte.
+            other @ (0 | 4097..=u32::MAX) => {
+                log::error!(
+                    "block size {other} is outside the 512..=4096 this daemon can read; \
+                     the partition table of this disk cannot be read"
+                );
+                return None;
+            }
+            other => {
+                log::warn!(
+                    "block size {other} has no GPT reader, and an MBR's units on such a medium \
+                     are ambiguous; no partition table is published (R-F53)"
+                );
+                return None;
+            }
         };
         struct Device<'a, D: Disk, E: ExecutorTrait> {
             disk: &'a mut D,
@@ -730,5 +758,86 @@ impl<T: Disk> SchemeAsync for DiskSchemeInner<T> {
 impl<D: Disk> DiskSchemeInner<D> {
     pub fn on_close(&mut self, id: usize) {
         let _ = self.handles.remove(id);
+    }
+}
+
+#[cfg(test)]
+mod block_size_tests {
+    use super::{Disk, DiskWrapper, TrivialExecutor};
+
+    /// A disk of `size` bytes with a given block size, holding one ordinary MBR: a single bootable
+    /// 0x83 entry at LBA 512, 512 blocks long. No GPT is ever written, so at 512 and 4096 the GPT
+    /// reader fails on the signature and the MBR fallback is what publishes -- the suite does not
+    /// exercise GPT parsing at all.
+    struct MemDisk {
+        bytes: Vec<u8>,
+        block_size: u32,
+    }
+
+    impl MemDisk {
+        fn with_mbr(size: usize, block_size: u32) -> Self {
+            let mut bytes = vec![0u8; size];
+            let e = 446;
+            bytes[e] = 0x80; // bootable
+            bytes[e + 4] = 0x83; // Linux
+            bytes[e + 8..e + 12].copy_from_slice(&512u32.to_le_bytes()); // rel_sector
+            bytes[e + 12..e + 16].copy_from_slice(&512u32.to_le_bytes()); // len
+            bytes[510] = 0x55;
+            bytes[511] = 0xAA;
+            Self { bytes, block_size }
+        }
+    }
+
+    impl Disk for MemDisk {
+        fn block_size(&self) -> u32 {
+            self.block_size
+        }
+        fn size(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+        async fn read(&mut self, block: u64, buffer: &mut [u8]) -> syscall::Result<usize> {
+            let at = block as usize * self.block_size as usize;
+            buffer.copy_from_slice(&self.bytes[at..at + buffer.len()]);
+            Ok(buffer.len())
+        }
+        async fn write(&mut self, block: u64, buffer: &[u8]) -> syscall::Result<usize> {
+            let at = block as usize * self.block_size as usize;
+            self.bytes[at..at + buffer.len()].copy_from_slice(buffer);
+            Ok(buffer.len())
+        }
+    }
+
+    fn published(block_size: u32) -> Option<Vec<(u64, u64)>> {
+        let mut disk = MemDisk::with_mbr(4 * 1024 * 1024, block_size);
+        DiskWrapper::pt(&mut disk, &TrivialExecutor).map(|pt| {
+            pt.partitions
+                .iter()
+                .map(|p| (p.start_lba, p.size))
+                .collect()
+        })
+    }
+
+    /// The two sizes that always worked still work, unchanged.
+    #[test]
+    fn mbr_at_512_and_4096_is_published() {
+        assert_eq!(published(512), Some(vec![(512, 512)]));
+        assert_eq!(published(4096), Some(vec![(512, 512)]));
+    }
+
+    /// A zero block size must be refused before anything divides by it. This is the case the
+    /// withdrawn MBR-only path got wrong: it reached `Device::read` and panicked.
+    #[test]
+    fn zero_block_size_is_refused_not_divided_by() {
+        assert_eq!(published(0), None);
+    }
+
+    /// Nothing outside 512..=4096 can be read here; nothing inside it but 512 and 4096 is
+    /// published, because an MBR's units on such media are ambiguous (R-F53). The log line that
+    /// says which is which is not observable from a test -- this crate installs no logger.
+    #[test]
+    fn other_block_sizes_return_none_without_panicking() {
+        for bs in [1, 511, 513, 1024, 2048, 4095, 4097, 8192, u32::MAX] {
+            assert_eq!(published(bs), None, "block size {bs}");
+        }
     }
 }
