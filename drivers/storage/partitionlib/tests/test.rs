@@ -135,3 +135,32 @@ fn gpt_wholly_zeroed_entry_is_not_published() {
     );
     assert!(table.partitions.is_empty());
 }
+
+/// The MBR-only reader answers the same table `get_partitions` does for an MBR disk, without a
+/// block size.
+#[test]
+fn mbr_only_reader_matches_get_partitions() {
+    let mut file = File::open("./resources/disk_mbr.img").unwrap();
+    let table = partitionlib::get_mbr_partition_table(&mut file)
+        .unwrap()
+        .unwrap();
+    assert_eq!(table, get_partitions_from_file("./resources/disk_mbr.img"));
+}
+
+/// ECMA-119: type byte 1 and `CD001` at byte 32768 mark a primary volume descriptor. A medium
+/// without it, one shorter than 32 KiB, and one carrying it all answer correctly.
+#[test]
+fn iso9660_descriptor_is_recognised() {
+    use partitionlib::has_iso9660_descriptor;
+    let mut plain = std::io::Cursor::new(vec![0u8; 65536]);
+    assert_eq!(has_iso9660_descriptor(&mut plain).unwrap(), false);
+    let mut short = std::io::Cursor::new(vec![0u8; 4096]);
+    assert_eq!(has_iso9660_descriptor(&mut short).unwrap(), false);
+    let mut iso = vec![0u8; 65536];
+    iso[32768] = 1;
+    iso[32769..32774].copy_from_slice(b"CD001");
+    assert_eq!(
+        has_iso9660_descriptor(&mut std::io::Cursor::new(iso)).unwrap(),
+        true
+    );
+}

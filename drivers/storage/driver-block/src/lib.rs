@@ -107,18 +107,14 @@ impl<T: Disk> DiskWrapper<T> {
         // R-F53. Only 512 and 4096 have a `LogicalBlockSize`, so only they can be searched for a
         // GPT header. Every other size took a bare `_ => return None`, which the consumers of `pt`
         // read as "this medium has no partition table" -- indistinguishable from an unpartitioned
-        // disk, and silent about why. It still returns `None`; now it says why, and by which of two
-        // different reasons.
-        //
-        // Reading the MBR for those sizes instead was tried and withdrawn. An MBR needs no block
-        // size to READ, but it needs one to INTERPRET, and on the one 2048-byte medium that is
-        // actually common -- a hybrid optical image -- the entries are authored in 512-byte units.
-        // Published in device blocks they would name a partition four times off the mark, and every
-        // read of it would succeed with the wrong bytes. Whether such media should publish anything
-        // is a behaviour decision recorded in R-F53, not taken here.
-        let bs = match disk.block_size() {
-            512 => LogicalBlockSize::Lb512,
-            4096 => LogicalBlockSize::Lb4096,
+        // disk, and silent about why. The sizes in between now get their MBR read and published,
+        // in units decided by what the medium is (see `mbr_on_unusual_block_size`); the sizes
+        // outside 512..=4096 are refused and say why.
+        let disk_bytes = disk.size();
+        let block_size = disk.block_size();
+        let bs = match block_size {
+            512 => Some(LogicalBlockSize::Lb512),
+            4096 => Some(LogicalBlockSize::Lb4096),
             // Below, `Device::read` divides the disk size by the block size, and `block_read`
             // slices a fixed [u8; 4096] to it: zero and anything above 4096 cannot be read here,
             // and reaching either would panic before the first byte. 1..=511 CAN be read that way
@@ -132,13 +128,7 @@ impl<T: Disk> DiskWrapper<T> {
                 );
                 return None;
             }
-            other => {
-                log::warn!(
-                    "block size {other} has no GPT reader, and an MBR's units on such a medium \
-                     are ambiguous; no partition table is published (R-F53)"
-                );
-                return None;
-            }
+            _ => None,
         };
         struct Device<'a, D: Disk, E: ExecutorTrait> {
             disk: &'a mut D,
@@ -188,16 +178,80 @@ impl<T: Disk> DiskWrapper<T> {
             }
         }
 
-        partitionlib::get_partitions(
-            &mut Device {
-                disk,
-                offset: 0,
-                executor,
-            },
-            bs,
-        )
-        .ok()
-        .flatten()
+        let mut device = Device {
+            disk,
+            offset: 0,
+            executor,
+        };
+        match bs {
+            Some(bs) => partitionlib::get_partitions(&mut device, bs).ok().flatten(),
+            None => Self::mbr_on_unusual_block_size(&mut device, disk_bytes, block_size),
+        }
+    }
+
+    /// The MBR of a medium whose block size is neither 512 nor 4096, published in the units the
+    /// medium was authored in and bounded by the medium (E-OS R-F53, second half).
+    ///
+    /// An MBR needs no block size to READ but one to INTERPRET. On the one common 2048-byte
+    /// medium -- a hybrid optical image -- the entries are in 512-byte units, so that the same
+    /// bytes boot from a USB stick; on a native disk they are in the device's own blocks. The
+    /// hybrid case is recognised by its ISO 9660 descriptor. Either way an entry is published
+    /// only if it starts and ends on a block boundary and lies inside the medium; anything else is
+    /// dropped and named in the log, never served four times off the mark with full-length
+    /// successes (which is what publishing the raw numbers in device blocks would do).
+    fn mbr_on_unusual_block_size<D: Read + Seek>(
+        device: &mut D,
+        disk_bytes: u64,
+        block_size: u32,
+    ) -> Option<PartitionTable> {
+        let bs = u64::from(block_size);
+        let table = match partitionlib::get_mbr_partition_table(device) {
+            Ok(Some(table)) => table,
+            Ok(None) => {
+                log::info!("block size {block_size} has no GPT reader and the medium has no MBR signature; no partition table");
+                return None;
+            }
+            Err(e) => {
+                log::warn!("block size {block_size} has no GPT reader and the MBR could not be read ({e}); no partition table");
+                return None;
+            }
+        };
+        let hybrid = partitionlib::has_iso9660_descriptor(device).unwrap_or(false);
+        let unit = if hybrid { 512 } else { bs };
+        log::info!(
+            "block size {block_size} has no GPT reader; MBR entries taken in {unit}-byte units ({})",
+            if hybrid {
+                "ISO 9660 descriptor at byte 32768: a hybrid image authored for 512-byte access"
+            } else {
+                "no ISO 9660 descriptor: a native disk, entries in its own blocks"
+            }
+        );
+        let mut partitions = Vec::with_capacity(table.partitions.len());
+        for (i, p) in table.partitions.iter().enumerate() {
+            let fits = p
+                .start_lba
+                .checked_mul(unit)
+                .zip(p.size.checked_mul(unit))
+                .filter(|(start, len)| start % bs == 0 && len % bs == 0)
+                .filter(|(start, len)| {
+                    start.checked_add(*len).is_some_and(|end| end <= disk_bytes)
+                });
+            match fits {
+                Some((start, len)) => partitions.push(partitionlib::Partition {
+                    start_lba: start / bs,
+                    size: len / bs,
+                    ..p.clone()
+                }),
+                None => log::warn!(
+                    "block size {block_size} MBR entry {i} (start {} len {} in {unit}-byte units) is not on a block boundary or reaches past the {disk_bytes}-byte medium; not published",
+                    p.start_lba, p.size
+                ),
+            }
+        }
+        Some(PartitionTable {
+            partitions,
+            kind: table.kind,
+        })
     }
 
     pub fn new(mut disk: T, executor: &impl ExecutorTrait) -> Self {
@@ -801,14 +855,31 @@ mod block_size_tests {
 
     impl MemDisk {
         fn with_mbr(size: usize, block_size: u32) -> Self {
+            Self::with_entries(size, block_size, &[(0x83, 512, 512)], false)
+        }
+
+        /// `entries` are (type, rel_sector, len) in whatever unit the test means; `iso` stamps an
+        /// ISO 9660 primary volume descriptor at byte 32768, which marks a hybrid image.
+        fn with_entries(
+            size: usize,
+            block_size: u32,
+            entries: &[(u8, u32, u32)],
+            iso: bool,
+        ) -> Self {
             let mut bytes = vec![0u8; size];
-            let e = 446;
-            bytes[e] = 0x80; // bootable
-            bytes[e + 4] = 0x83; // Linux
-            bytes[e + 8..e + 12].copy_from_slice(&512u32.to_le_bytes()); // rel_sector
-            bytes[e + 12..e + 16].copy_from_slice(&512u32.to_le_bytes()); // len
+            for (i, (ty, rel, len)) in entries.iter().enumerate() {
+                let e = 446 + 16 * i;
+                bytes[e] = 0x80; // bootable
+                bytes[e + 4] = *ty;
+                bytes[e + 8..e + 12].copy_from_slice(&rel.to_le_bytes());
+                bytes[e + 12..e + 16].copy_from_slice(&len.to_le_bytes());
+            }
             bytes[510] = 0x55;
             bytes[511] = 0xAA;
+            if iso {
+                bytes[32768] = 1;
+                bytes[32769..32774].copy_from_slice(b"CD001");
+            }
             Self { bytes, block_size }
         }
     }
@@ -871,6 +942,10 @@ mod block_size_tests {
     }
 
     fn published(block_size: u32) -> Option<Vec<(u64, u64)>> {
+        published_on(MemDisk::with_mbr(4 * 1024 * 1024, block_size))
+    }
+
+    fn published_on(mut disk: MemDisk) -> Option<Vec<(u64, u64)>> {
         INSTALL.call_once(|| {
             log::set_logger(&Capture).unwrap();
             log::set_max_level(log::LevelFilter::Trace);
@@ -879,7 +954,6 @@ mod block_size_tests {
         // share one thread, and a record left by the previous test would otherwise be counted here.
         let me = std::thread::current().id();
         RECORDS.lock().unwrap().retain(|(t, _, _)| *t != me);
-        let mut disk = MemDisk::with_mbr(4 * 1024 * 1024, block_size);
         DiskWrapper::pt(&mut disk, &TrivialExecutor).map(|pt| {
             pt.partitions
                 .iter()
@@ -917,14 +991,56 @@ mod block_size_tests {
         }
     }
 
-    /// Sizes a medium can report but no reader can interpret unambiguously are refused with a
-    /// warning that names the decision (R-F53), not an error.
+    /// Sizes a medium can report but that have no GPT reader now publish the MBR, in the device's
+    /// own blocks when there is no ISO 9660 descriptor, and say so at Info -- not Warn, not Error.
     #[test]
-    fn unusual_but_possible_block_sizes_are_refused_with_a_warning() {
+    fn unusual_block_sizes_publish_the_mbr_in_device_units() {
         for bs in [513, 1024, 2048, 4095] {
-            assert_eq!(published(bs), None, "block size {bs}");
-            assert_eq!(logged_for(bs), vec![log::Level::Warn], "block size {bs}");
+            assert_eq!(published(bs), Some(vec![(512, 512)]), "block size {bs}");
+            assert_eq!(logged_for(bs), vec![log::Level::Info], "block size {bs}");
         }
+    }
+
+    /// A hybrid image (ISO 9660 descriptor present) has its MBR in 512-byte units: on a 2048-byte
+    /// medium every start and length is divided by four. An entry that is not a whole number of
+    /// blocks in those units is dropped, not rounded.
+    #[test]
+    fn hybrid_iso_at_2048_is_rescaled_from_512_byte_units() {
+        let disk = MemDisk::with_entries(
+            4 * 1024 * 1024,
+            2048,
+            &[(0xEF, 2048, 4096), (0x83, 3, 8)],
+            true,
+        );
+        assert_eq!(published_on(disk), Some(vec![(512, 1024)]));
+        let levels = logged_for(2048);
+        assert!(
+            levels.contains(&log::Level::Warn),
+            "the unaligned entry must be named: {levels:?}"
+        );
+    }
+
+    /// The same numbers without the descriptor are a native disk's own blocks: no rescaling, and
+    /// the entry that then reaches past the 4 MiB medium (2048 blocks of 2048) is dropped while
+    /// its neighbour stays.
+    #[test]
+    fn native_2048_entry_past_the_medium_is_dropped() {
+        let disk = MemDisk::with_entries(
+            4 * 1024 * 1024,
+            2048,
+            &[(0x83, 1024, 2048), (0x83, 16, 16)],
+            false,
+        );
+        assert_eq!(published_on(disk), Some(vec![(16, 16)]));
+    }
+
+    /// A 2048-byte medium with no MBR signature publishes nothing and says why at Info.
+    #[test]
+    fn unusual_block_size_without_an_mbr_publishes_nothing() {
+        let mut disk = MemDisk::with_entries(4 * 1024 * 1024, 2048, &[], false);
+        disk.bytes[510] = 0;
+        disk.bytes[511] = 0;
+        assert_eq!(published_on(disk), None);
     }
 
     /// The refusal in `pt` covered only the partition probe: a device reporting block size 0
