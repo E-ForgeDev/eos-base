@@ -684,6 +684,18 @@ fn main() {
 }
 
 fn daemon_main(daemon: daemon::Daemon) -> ! {
+    // No logger was ever installed here and nothing called `log::set_max_level`, so `log`'s level
+    // gate stayed at Off and every `log::` line this daemon and `driver-block` emit was skipped
+    // before its arguments were even evaluated -- read in the source, not measured (E-OS R-F53:
+    // the block-size refusal in `DiskWrapper::pt` says WHY a disk gets no partition table; a
+    // capturing logger in driver-block's tests hears it, and in this daemon nothing could).
+    common::setup_logging(
+        "disk",
+        "raid",
+        "raid1d",
+        common::output_level(),
+        common::file_level(),
+    );
     let Some(disk) = assemble() else {
         // No array on this machine: report readiness and bow out quietly,
         // exactly like lived does without a live disk.

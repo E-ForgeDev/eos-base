@@ -27,6 +27,18 @@ fn main() {
 
 fn daemon(daemon: daemon::Daemon) -> ! {
     common::init();
+    // No logger was ever installed here and nothing called `log::set_max_level`, so `log`'s level
+    // gate stayed at Off and every `log::` line this daemon and `driver-block` emit was skipped
+    // before its arguments were even evaluated -- read in the source, not measured (E-OS R-F53:
+    // the block-size refusal in `DiskWrapper::pt` says WHY a disk gets no partition table; a
+    // capturing logger in driver-block's tests hears it, and in this daemon nothing could).
+    common::setup_logging(
+        "disk",
+        "sdhci",
+        "bcm2835-sdhcid",
+        common::output_level(),
+        common::file_level(),
+    );
     let dtb_data = get_dtb();
     println!("read from OS, len = {}", dtb_data.len());
     if dtb_data.len() == 0 {

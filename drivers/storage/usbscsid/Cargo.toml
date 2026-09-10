@@ -13,6 +13,7 @@ base64 = "0.11" # Only for debugging
 libredox.workspace = true
 plain.workspace = true
 driver-block = { path = "../driver-block" }
+common = { path = "../../common" }
 daemon = { path = "../../../daemon" }
 redox_event.workspace = true
 redox_syscall = { workspace = true, features = ["std"] }
