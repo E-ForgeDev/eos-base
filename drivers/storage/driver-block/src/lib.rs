@@ -835,10 +835,13 @@ mod block_size_tests {
     /// The whole point of the change is the log line, and this crate installs no logger -- so the
     /// tests install one. `log::set_logger` is process-global and tests share the process, so it is
     /// installed once and every record is kept, tagged with the thread that logged it; assertions
-    /// pick out their own thread's records for the block size in question, and every probe
-    /// starts by dropping its thread's earlier records. Without both the suite was
-    /// order-dependent: two tests log for block size 0, and the second record landed in the
-    /// first test's assertion on every serial run and about half the parallel ones.
+    /// pick out their own thread's records for the block size in question. libtest runs every
+    /// test on a thread of its own, with `--test-threads=1` too, so the tag is the whole fix:
+    /// without it two tests log for block size 0, and the second record landed in the first
+    /// test's assertion on every serial run and about half the parallel ones. (A "clear this
+    /// thread's records before each probe" step that was here briefly did nothing for that and
+    /// made `mbr_at_512_and_4096_is_published_silently` vacuous -- the 4096 probe wiped the 512
+    /// record before it was asserted empty. A reviewer's mutation showed it.)
     struct Capture;
     static RECORDS: Mutex<Vec<(std::thread::ThreadId, log::Level, String)>> =
         Mutex::new(Vec::new());
@@ -875,10 +878,6 @@ mod block_size_tests {
             log::set_logger(&Capture).unwrap();
             log::set_max_level(log::LevelFilter::Trace);
         });
-        // Start every probe with a clean slate for THIS thread: with `--test-threads=1` all tests
-        // share one thread, and a record left by the previous test would otherwise be counted here.
-        let me = std::thread::current().id();
-        RECORDS.lock().unwrap().retain(|(t, _, _)| *t != me);
         let mut disk = MemDisk::with_mbr(4 * 1024 * 1024, block_size);
         DiskWrapper::pt(&mut disk, &TrivialExecutor).map(|pt| {
             pt.partitions
