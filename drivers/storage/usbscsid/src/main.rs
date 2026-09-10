@@ -15,16 +15,6 @@ fn main() {
     daemon::Daemon::new(daemon);
 }
 fn daemon(daemon: daemon::Daemon) -> ! {
-    // Every log line this daemon and `driver-block` emit was computed and dropped: no logger was
-    // ever installed here. Measured 2026-09-10 (E-OS R-F53): the block-size refusal in
-    // `DiskWrapper::pt` says WHY a disk gets no partition table, and in this daemon nobody heard it.
-    common::setup_logging(
-        "disk",
-        "usb",
-        "usbscsid",
-        common::output_level(),
-        common::file_level(),
-    );
     let mut args = env::args().skip(1);
 
     const USAGE: &'static str = "usbscsid <scheme> <port> <protocol>";
@@ -47,6 +37,21 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     );
 
     let disk_scheme_name = format!("disk.usb-{scheme}+{port}-scsi");
+    // No logger was ever installed here and nothing called `log::set_max_level`, so `log`'s level
+    // gate stayed at Off and every `log::` line this daemon and `driver-block` emit was skipped
+    // before its arguments were even evaluated -- read in the source, not measured (E-OS R-F53:
+    // the block-size refusal in `DiskWrapper::pt` says WHY a disk gets no partition table; a
+    // capturing logger in driver-block's tests hears it, and in this daemon nothing could).
+    // xhcid spawns one usbscsid per USB mass-storage interface (xhcid/drivers.toml), so the
+    // logfile is keyed on the scheme and port like the PCI daemons key theirs on the function;
+    // a fixed name would have two disks `File::create` (O_TRUNC) the same file on the ramfs.
+    common::setup_logging(
+        "disk",
+        "usb",
+        &format!("usbscsid-{scheme}+{port}"),
+        common::output_level(),
+        common::file_level(),
+    );
 
     // TODO: Use eventfds.
     let handle =
