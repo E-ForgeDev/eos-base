@@ -953,7 +953,6 @@ mod block_size_tests {
             log::set_logger(&Capture).unwrap();
             log::set_max_level(log::LevelFilter::Trace);
         });
-        let mut disk = MemDisk::with_mbr(4 * 1024 * 1024, block_size);
         DiskWrapper::pt(&mut disk, &TrivialExecutor).map(|pt| {
             pt.partitions
                 .iter()
