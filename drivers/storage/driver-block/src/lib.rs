@@ -121,8 +121,10 @@ impl<T: Disk> DiskWrapper<T> {
             4096 => LogicalBlockSize::Lb4096,
             // Below, `Device::read` divides the disk size by the block size, and `block_read`
             // slices a fixed [u8; 4096] to it: zero and anything above 4096 cannot be read at all,
-            // and reaching either would panic before the first byte.
-            other @ (0 | 4097..=u32::MAX) => {
+            // and reaching either would panic before the first byte. No block device reports a
+            // size under 512 either; such a value is a lie or a bug, and belongs here, not with
+            // the sizes that merely lack a reader.
+            other @ (0..=511 | 4097..=u32::MAX) => {
                 log::error!(
                     "block size {other} is outside the 512..=4096 this daemon can read; \
                      the partition table of this disk cannot be read"
