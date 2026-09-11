@@ -1216,6 +1216,7 @@ name = "lived"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "common",
  "daemon",
  "driver-block",
  "libredox",
@@ -1611,6 +1612,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 name = "raid1d"
 version = "0.1.0"
 dependencies = [
+ "common",
  "daemon",
  "driver-block",
  "libredox",
@@ -2418,6 +2420,7 @@ name = "usbscsid"
 version = "0.1.0"
 dependencies = [
  "base64 0.11.0",
+ "common",
  "daemon",
  "driver-block",
  "libredox",
