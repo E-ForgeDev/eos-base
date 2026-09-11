@@ -10,10 +10,20 @@ fn main() -> Result<()> {
     let mut args = pico_args::Arguments::from_env();
     let initfs = args.contains("--initfs");
 
+    // pcid-spawner runs twice per boot, from init.initfs.d/40_pcid-spawner-initfs.service
+    // (`--initfs`) and from init.d/00_pcid-spawner.service, and the logger opens its file with
+    // `File::create`. MEASURED 2026-09-11 (E-OS guest, eos-base 6ffd7f0a): under one fixed base,
+    // "pci-spawner.log" (which `setup_logging` turned into `pci-spawner.log.log`), the file held
+    // only the rootfs run's two spawn lines (xhcid, e1000d), while the serial console of the same
+    // boot also showed the initfs run spawning nvmed and ahcid. One file per run.
     common::setup_logging(
         "bus",
         "pci",
-        "pci-spawner.log",
+        if initfs {
+            "pcid-spawner-initfs"
+        } else {
+            "pcid-spawner"
+        },
         common::output_level(),
         common::file_level(),
     );
