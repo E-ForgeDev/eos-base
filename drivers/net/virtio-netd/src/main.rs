@@ -44,10 +44,22 @@ fn daemon(
     daemon: daemon::Daemon,
     mut pcid_handle: PciFunctionHandle,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let pci_config = pcid_handle.config();
+
+    let mut name = pci_config.func.name();
+    name.push_str("_virtio_net");
+
+    let scheme_name = format!("network.{name}");
+
+    // pcid-spawner starts one virtio-netd per virtio-net PCI function, so the logfile is keyed on
+    // the scheme name, as in virtio-blkd. MEASURED 2026-09-11 (E-OS guest, two virtio-net NICs,
+    // two spawns): under the fixed name "virtio-netd" both instances wrote to
+    // /scheme/logging/net/pci/virtio-netd.log, which then held only the lines of the NIC with MAC
+    // 52:54:00:12:34:58; the other NIC's startup and MAC lines were not in it.
     common::setup_logging(
         "net",
         "pci",
-        "virtio-netd",
+        &scheme_name,
         common::output_level(),
         common::file_level(),
     );
@@ -55,8 +67,6 @@ fn daemon(
     // Double check that we have the right device.
     //
     // 0x1000 - virtio-net
-    let pci_config = pcid_handle.config();
-
     assert_eq!(pci_config.func.full_device_id.device_id, 0x1000);
     log::info!("virtio-net: initiating startup sequence :^)");
 
@@ -111,9 +121,6 @@ fn daemon(
 
     device.transport.run_device();
 
-    let mut name = pci_config.func.name();
-    name.push_str("_virtio_net");
-
     let device = VirtioNet::new(mac_address, rx_queue, tx_queue);
     let mut scheme = NetworkScheme::new(
         move || {
@@ -121,7 +128,7 @@ fn daemon(
             device
         },
         daemon,
-        format!("network.{name}"),
+        scheme_name,
     );
 
     let mut event_queue = File::open("/scheme/event")?;
