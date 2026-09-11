@@ -195,7 +195,14 @@ impl<T: Disk> DiskWrapper<T> {
             executor,
         };
         match bs {
-            Some(bs) => partitionlib::get_partitions(&mut device, bs).ok().flatten(),
+            // An error here -- a failed or short block read while looking for the table -- used
+            // to be swallowed into `None`, indistinguishable from "no table". It is named now.
+            Some(bs) => partitionlib::get_partitions(&mut device, bs)
+                .map_err(|e| {
+                    log::warn!("block size {block_size} the partition table could not be read ({e}); none published")
+                })
+                .ok()
+                .flatten(),
             None => Self::mbr_on_unusual_block_size(&mut device, disk_bytes, block_size),
         }
     }
@@ -1094,12 +1101,15 @@ mod block_size_tests {
 
     /// A short block read -- `usbscsid` hands back `transfer_len - residue` -- used to trip an
     /// assert inside `Device::read` and abort the daemon during `DiskScheme::new`. Now `pt`
-    /// answers `None`; the daemon keeps running.
+    /// answers `None`, at Warn, on every size; the daemon keeps running.
     #[test]
     fn short_block_read_is_none_not_a_panic() {
-        let mut disk = MemDisk::with_entries(16 * 1024 * 1024, 2048, &[(0x83, 16, 16)], false);
-        disk.short_block = Some(0);
-        assert_eq!(published_on(disk), None);
+        for bs in [512, 2048, 4096] {
+            let mut disk = MemDisk::with_entries(16 * 1024 * 1024, bs, &[(0x83, 16, 16)], false);
+            disk.short_block = Some(0);
+            assert_eq!(published_on(disk), None, "block size {bs}");
+            assert_eq!(logged_for(bs), vec![log::Level::Warn], "block size {bs}");
+        }
     }
 
     /// A medium shorter than the descriptor's end is decided from its size, through the daemon's

@@ -88,10 +88,11 @@ pub fn get_mbr_partition_table<D: Read + Seek>(
 }
 
 /// Whether the medium carries an ISO 9660 volume descriptor set: the set begins at logical
-/// sector 16 of 2048 bytes, i.e. byte 32768 (ECMA-119 6.1.2, 6.3), and every descriptor in it
-/// carries the identifier `CD001` at bytes 1..6 after a one-byte type (8.3, 8.4.2, 8.5.2). Any
-/// type is accepted -- the standard fixes where the set starts, not which descriptor comes
-/// first (in practice the primary one, type 1, does).
+/// sector 16 of 2048 bytes, i.e. byte 32768 (ECMA-119 6.1.2, 6.3); every descriptor opens with a
+/// one-byte type from the standard's set -- 0 boot record, 1 primary, 2 supplementary, 3
+/// partition, 255 terminator (8.1.1) -- followed by the identifier `CD001` (8.1.2). Any of those
+/// types is accepted, because the standard fixes where the set starts, not which descriptor
+/// comes first (in practice the primary one does); a type outside the set is not a descriptor.
 ///
 /// A hybrid optical image has one, and its MBR entries are authored in 512-byte units so that the
 /// same bytes boot from a USB stick; a native disk has none, and its MBR entries are in the
@@ -103,9 +104,12 @@ pub fn get_mbr_partition_table<D: Read + Seek>(
 /// producer of such a medium is known (every isohybrid tool writes 512-byte units, and an ISO
 /// filesystem inside a partition puts its descriptors elsewhere).
 ///
-/// A medium shorter than the descriptor's end is "no", decided from its size, so that a reader
-/// which answers EOVERFLOW for a block past the end (the daemon's) and one which answers a short
-/// read (`Cursor`) agree. Any other read error is an error: the caller must not guess units.
+/// A medium shorter than the descriptor's end is "no", decided from its byte size, so that a
+/// reader which answers EOVERFLOW for a block past the end (the daemon's) and one which answers
+/// a short read (`Cursor`) agree -- for a medium of whole blocks, which is what every driver
+/// reports (size = block count x block size). A size that is not a whole number of blocks and
+/// falls between 32774 and the end of block 16 is refused by the daemon's reader as an error;
+/// that is on the safe side. Any other read error is an error: the caller must not guess units.
 pub fn has_iso9660_descriptor<D: Read + Seek>(device: &mut D) -> io::Result<bool> {
     let len = device.seek(io::SeekFrom::End(0))?;
     if len < 32768 + 6 {
