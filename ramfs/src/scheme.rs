@@ -127,46 +127,163 @@ impl Scheme {
 
         Ok(())
     }
+}
 
-    fn open_existing(&mut self, path: &str, flags: usize, uid: u32, gid: u32) -> Result<Inode> {
-        let inode = self.filesystem.resolve(path, uid, gid)?;
-        let file = self
-            .filesystem
-            .files
-            .get_mut(&inode)
-            .ok_or(Error::new(EIO))?;
+fn open_existing(
+    filesystem: &mut Filesystem,
+    path: &str,
+    flags: usize,
+    uid: u32,
+    gid: u32,
+) -> Result<Inode> {
+    let inode = filesystem.resolve(path, uid, gid)?;
+    let file = filesystem.files.get_mut(&inode).ok_or(Error::new(EIO))?;
 
-        if flags & O_STAT == 0 && flags & O_DIRECTORY != 0 && file.mode & MODE_TYPE != MODE_DIR {
-            return Err(Error::new(ENOTDIR));
+    if flags & O_STAT == 0 && flags & O_DIRECTORY != 0 && file.mode & MODE_TYPE != MODE_DIR {
+        return Err(Error::new(ENOTDIR));
+    }
+
+    // Unlike on Linux, which allows directories to be opened without O_DIRECTORY, Redox has no
+    // getdents(2) syscall, and thus it adds the additional restriction that directories have
+    // to be opened with O_DIRECTORY, if they aren't opened with O_STAT to check whether it's a
+    // directory.
+    if flags & O_STAT == 0 && flags & O_DIRECTORY == 0 && file.mode & MODE_TYPE == MODE_DIR {
+        return Err(Error::new(EISDIR));
+    }
+
+    let current_perm = current_perm(file, uid, gid);
+    check_permissions(flags, current_perm)?;
+
+    let opened_as_write = flags & O_ACCMODE == O_WRONLY || flags & O_ACCMODE == O_RDWR;
+
+    if flags & O_TRUNC == O_TRUNC && opened_as_write {
+        match file.data {
+            // file.data and file.mode should match
+            FileData::Directory(_) => return Err(Error::new(EBADFD)),
+
+            // If we opened an existing file with O_CREAT and O_TRUNC
+            FileData::File(ref mut data) => data.clear(),
+        }
+    }
+
+    file.open_handles += 1;
+
+    Ok(Inode(inode))
+}
+
+/// Everything `openat` does below its dirfd check, with the caller's uid and gid passed in. It
+/// takes the filesystem alone so its permission decisions can be tested on a host: a `CallerCtx`
+/// cannot be built outside redox-scheme (its `Id` has a private field), and a `Scheme` holds a
+/// `libredox::Fd`, whose drop links only on Redox.
+fn open_path(
+    filesystem: &mut Filesystem,
+    path: &str,
+    flags: usize,
+    fcntl_flags: u32,
+    uid: u32,
+    gid: u32,
+) -> Result<usize> {
+    // Existence is decided with the caller's credentials. Resolving as uid 0 answered EEXIST to
+    // O_CREAT|O_EXCL for a name inside a directory the caller cannot search, and EACCES
+    // otherwise -- a way to learn which names exist there.
+    let exists = filesystem.resolve(path, uid, gid).is_ok();
+    if flags & O_CREAT != 0 && flags & O_EXCL != 0 && exists {
+        return Err(Error::new(EEXIST));
+    }
+
+    let inode = if flags & O_CREAT != 0 && exists {
+        open_existing(filesystem, path, flags, uid, gid)?.0
+    } else if flags & O_CREAT != 0 {
+        if flags & O_STAT != 0 {
+            return Err(Error::new(EINVAL));
         }
 
-        // Unlike on Linux, which allows directories to be opened without O_DIRECTORY, Redox has no
-        // getdents(2) syscall, and thus it adds the additional restriction that directories have
-        // to be opened with O_DIRECTORY, if they aren't opened with O_STAT to check whether it's a
-        // directory.
-        if flags & O_STAT == 0 && flags & O_DIRECTORY == 0 && file.mode & MODE_TYPE == MODE_DIR {
-            return Err(Error::new(EISDIR));
-        }
+        let (parent_dir_inode, new_name) = filesystem.resolve_except_last(path, uid, gid)?;
+        let new_name = new_name.ok_or(Error::new(EINVAL))?; // cannot mkdir /
 
-        let current_perm = current_perm(file, uid, gid);
-        check_permissions(flags, current_perm)?;
-
-        let opened_as_write = flags & O_ACCMODE == O_WRONLY || flags & O_ACCMODE == O_RDWR;
-
-        if flags & O_TRUNC == O_TRUNC && opened_as_write {
-            match file.data {
-                // file.data and file.mode should match
-                FileData::Directory(_) => return Err(Error::new(EBADFD)),
-
-                // If we opened an existing file with O_CREAT and O_TRUNC
-                FileData::File(ref mut data) => data.clear(),
+        // Creating a name needs write and search permission on the directory it goes into, as on
+        // POSIX; upstream's cf43be43 ("ramfs: Check dir permission on file creation") checks write
+        // only. MEASURED 2026-09-11 (E-OS guest, eos-base 6ffd7f0a): without any check, uid 1000 in
+        // a shell root started with `su user` created /scheme/logging/disk/pci/uid1000-created.log
+        // inside that root-owned 0755 directory.
+        {
+            let parent_file = filesystem
+                .files
+                .get(&parent_dir_inode)
+                .ok_or(Error::new(EIO))?;
+            if current_perm(parent_file, uid, gid) & 0o3 != 0o3 {
+                return Err(Error::new(EACCES));
             }
         }
 
-        file.open_handles += 1;
+        let current_time = filesystem::current_time();
 
-        Ok(Inode(inode))
-    }
+        let new_inode_number = filesystem.next_inode_number()?;
+
+        let mut mode = (flags & 0xFFFF) as u16;
+
+        let new_inode = if flags & O_DIRECTORY != 0 {
+            if mode & MODE_TYPE == 0 {
+                mode |= MODE_DIR
+            }
+            if mode & MODE_TYPE != MODE_DIR {
+                return Err(Error::new(EINVAL));
+            }
+
+            File {
+                atime: current_time,
+                ctime: current_time,
+                mtime: current_time,
+                gid: gid,
+                uid: uid,
+                mode,
+                nlink: 2, // parent entry, "."
+                data: FileData::Directory(IndexMap::new()),
+                open_handles: 1,
+                parent: Inode(parent_dir_inode),
+            }
+        } else {
+            if mode & MODE_TYPE == 0 {
+                mode |= MODE_FILE
+            }
+            if mode & MODE_TYPE == MODE_DIR {
+                return Err(Error::new(EINVAL));
+            }
+
+            File {
+                atime: current_time,
+                ctime: current_time,
+                mtime: current_time,
+                gid: gid,
+                uid: uid,
+                mode,
+                nlink: 1,
+                data: FileData::File(Vec::new()),
+                open_handles: 1,
+                parent: Inode(parent_dir_inode),
+            }
+        };
+        let current_perm = current_perm(&new_inode, uid, gid);
+        check_permissions(flags, current_perm)?;
+
+        filesystem.files.insert(new_inode_number, new_inode);
+
+        let parent_file = filesystem
+            .files
+            .get_mut(&parent_dir_inode)
+            .ok_or(Error::new(EIO))?;
+        match parent_file.data {
+            FileData::File(_) => return Err(Error::new(EIO)),
+            FileData::Directory(ref mut entries) => {
+                entries.insert(new_name.to_owned(), Inode(new_inode_number));
+            }
+        }
+
+        new_inode_number
+    } else {
+        open_existing(filesystem, path, flags | fcntl_flags as usize, uid, gid)?.0
+    };
+    Ok(inode)
 }
 
 impl SchemeSync for Scheme {
@@ -185,92 +302,14 @@ impl SchemeSync for Scheme {
             return Err(Error::new(EACCES));
         }
 
-        let exists = self.filesystem.resolve(path, 0, 0).is_ok();
-        if flags & O_CREAT != 0 && flags & O_EXCL != 0 && exists {
-            return Err(Error::new(EEXIST));
-        }
-
-        let inode = if flags & O_CREAT != 0 && exists {
-            self.open_existing(path, flags, ctx.uid, ctx.gid)?.0
-        } else if flags & O_CREAT != 0 {
-            if flags & O_STAT != 0 {
-                return Err(Error::new(EINVAL));
-            }
-
-            let (parent_dir_inode, new_name) = self
-                .filesystem
-                .resolve_except_last(path, ctx.uid, ctx.gid)?;
-            let new_name = new_name.ok_or(Error::new(EINVAL))?; // cannot mkdir /
-
-            let current_time = filesystem::current_time();
-
-            let new_inode_number = self.filesystem.next_inode_number()?;
-
-            let mut mode = (flags & 0xFFFF) as u16;
-
-            let new_inode = if flags & O_DIRECTORY != 0 {
-                if mode & MODE_TYPE == 0 {
-                    mode |= MODE_DIR
-                }
-                if mode & MODE_TYPE != MODE_DIR {
-                    return Err(Error::new(EINVAL));
-                }
-
-                File {
-                    atime: current_time,
-                    ctime: current_time,
-                    mtime: current_time,
-                    gid: ctx.gid,
-                    uid: ctx.uid,
-                    mode,
-                    nlink: 2, // parent entry, "."
-                    data: FileData::Directory(IndexMap::new()),
-                    open_handles: 1,
-                    parent: Inode(parent_dir_inode),
-                }
-            } else {
-                if mode & MODE_TYPE == 0 {
-                    mode |= MODE_FILE
-                }
-                if mode & MODE_TYPE == MODE_DIR {
-                    return Err(Error::new(EINVAL));
-                }
-
-                File {
-                    atime: current_time,
-                    ctime: current_time,
-                    mtime: current_time,
-                    gid: ctx.gid,
-                    uid: ctx.uid,
-                    mode,
-                    nlink: 1,
-                    data: FileData::File(Vec::new()),
-                    open_handles: 1,
-                    parent: Inode(parent_dir_inode),
-                }
-            };
-            let current_perm = current_perm(&new_inode, ctx.uid, ctx.gid);
-            check_permissions(flags, current_perm)?;
-
-            self.filesystem.files.insert(new_inode_number, new_inode);
-
-            let parent_file = self
-                .filesystem
-                .files
-                .get_mut(&parent_dir_inode)
-                .ok_or(Error::new(EIO))?;
-            match parent_file.data {
-                FileData::File(_) => return Err(Error::new(EIO)),
-                FileData::Directory(ref mut entries) => {
-                    entries.insert(new_name.to_owned(), Inode(new_inode_number));
-                }
-            }
-
-            new_inode_number
-        } else {
-            self.open_existing(path, flags | fcntl_flags as usize, ctx.uid, ctx.gid)?
-                .0
-        };
+        let inode = open_path(
+            &mut self.filesystem,
+            path,
+            flags,
+            fcntl_flags,
+            ctx.uid,
+            ctx.gid,
+        )?;
         let new_id = self.handles.insert(Handle::Inode(inode));
         Ok(OpenResult::ThisScheme {
             number: new_id,
@@ -790,4 +829,205 @@ fn read_u32(buffer: &[u8], offset: usize) -> Result<u32> {
         .ok_or_else(|| Error::new(EINVAL))?;
 
     Ok(u32::from_le_bytes(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROOT: usize = Filesystem::ROOT_INODE;
+    const USER: u32 = 1000;
+    const CREATE: usize = O_CREAT | O_WRONLY | 0o644;
+
+    fn add(
+        fs: &mut Filesystem,
+        parent: usize,
+        name: &str,
+        mode: u16,
+        uid: u32,
+        dir: bool,
+    ) -> usize {
+        let inode = fs.next_inode_number().unwrap();
+        let now = filesystem::current_time();
+        let data = if dir {
+            FileData::Directory(IndexMap::new())
+        } else {
+            FileData::File(Vec::new())
+        };
+        let file = File {
+            mode,
+            uid,
+            gid: uid,
+            nlink: if dir { 2 } else { 1 },
+            parent: Inode(parent),
+            open_handles: 0,
+            atime: now,
+            ctime: now,
+            mtime: now,
+            data,
+        };
+        fs.files.insert(inode, file);
+        match fs.files.get_mut(&parent).unwrap().data {
+            FileData::Directory(ref mut dentries) => {
+                dentries.insert(name.to_string(), Inode(inode));
+            }
+            FileData::File(_) => panic!("{}: parent {} is a file", name, parent),
+        }
+        inode
+    }
+
+    /// /disk/pci/ahcid.log (root, 0755 directories), /secret/inner (root, 0700), /home (uid 1000,
+    /// 0700), /rwonly (uid 1000, 0600: read and write, no search) and /wxonly (uid 1000, 0300: write
+    /// and search, no read). Built directly: `Filesystem::new` opens /scheme/memory, which exists
+    /// only on Redox.
+    fn filesystem() -> Filesystem {
+        let now = filesystem::current_time();
+        let root = File {
+            mode: MODE_DIR | 0o755,
+            uid: 0,
+            gid: 0,
+            nlink: 1,
+            parent: Inode(ROOT),
+            open_handles: 0,
+            atime: now,
+            ctime: now,
+            mtime: now,
+            data: FileData::Directory(IndexMap::new()),
+        };
+        let mut fs = Filesystem {
+            files: std::iter::once((ROOT, root)).collect(),
+            memory_file: std::fs::File::open("/dev/null").unwrap(),
+            last_inode_number: ROOT,
+        };
+        let disk = add(&mut fs, ROOT, "disk", MODE_DIR | 0o755, 0, true);
+        let pci = add(&mut fs, disk, "pci", MODE_DIR | 0o755, 0, true);
+        add(&mut fs, pci, "ahcid.log", MODE_FILE | 0o644, 0, false);
+        let secret = add(&mut fs, ROOT, "secret", MODE_DIR | 0o700, 0, true);
+        add(&mut fs, secret, "inner", MODE_FILE | 0o644, 0, false);
+        add(&mut fs, ROOT, "home", MODE_DIR | 0o700, USER, true);
+        add(&mut fs, ROOT, "rwonly", MODE_DIR | 0o600, USER, true);
+        add(&mut fs, ROOT, "wxonly", MODE_DIR | 0o300, USER, true);
+        fs
+    }
+
+    fn errno<T>(r: Result<T>) -> std::result::Result<T, i32> {
+        r.map_err(|e| e.errno)
+    }
+
+    #[test]
+    fn root_still_creates_anywhere() {
+        let mut fs = filesystem();
+        let a = errno(open_path(&mut fs, "disk/pci/new.log", CREATE, 0, 0, 0));
+        let b = errno(open_path(&mut fs, "secret/new.log", CREATE, 0, 0, 0));
+        assert!(a.is_ok() && b.is_ok(), "{:?} {:?}", a, b);
+    }
+
+    #[test]
+    fn without_write_permission_on_the_parent_nothing_is_created() {
+        let mut fs = filesystem();
+        let file = errno(open_path(
+            &mut fs,
+            "disk/pci/uid1000-created.log",
+            CREATE,
+            0,
+            USER,
+            USER,
+        ));
+        let dir_flags = O_CREAT | O_DIRECTORY | O_RDONLY | 0o755;
+        let dir = errno(open_path(
+            &mut fs,
+            "disk/pci/newdir",
+            dir_flags,
+            0,
+            USER,
+            USER,
+        ));
+        let file_exists = fs.resolve("disk/pci/uid1000-created.log", 0, 0).is_ok();
+        let dir_exists = fs.resolve("disk/pci/newdir", 0, 0).is_ok();
+        assert_eq!(
+            (file.err(), dir.err(), file_exists, dir_exists),
+            (Some(EACCES), Some(EACCES), false, false),
+            "file {:?}, dir {:?}",
+            file,
+            dir
+        );
+    }
+
+    #[test]
+    fn write_permission_without_search_permission_is_not_enough() {
+        let mut fs = filesystem();
+        let r = errno(open_path(&mut fs, "rwonly/new.log", CREATE, 0, USER, USER));
+        assert_eq!(r.err(), Some(EACCES), "{:?}", r);
+    }
+
+    #[test]
+    fn write_and_search_permission_without_read_is_enough() {
+        let mut fs = filesystem();
+        let r = errno(open_path(&mut fs, "wxonly/new.log", CREATE, 0, USER, USER));
+        assert!(r.is_ok(), "{:?}", r);
+    }
+
+    #[test]
+    fn the_owner_of_a_writable_searchable_directory_still_creates() {
+        let mut fs = filesystem();
+        let r = errno(open_path(&mut fs, "home/new.log", CREATE, 0, USER, USER));
+        assert!(r.is_ok(), "{:?}", r);
+        assert!(fs.resolve("home/new.log", USER, USER).is_ok());
+    }
+
+    #[test]
+    fn o_excl_does_not_reveal_names_in_a_directory_the_caller_cannot_search() {
+        let mut fs = filesystem();
+        let existing = errno(open_path(
+            &mut fs,
+            "secret/inner",
+            CREATE | O_EXCL,
+            0,
+            USER,
+            USER,
+        ));
+        let missing = errno(open_path(
+            &mut fs,
+            "secret/missing",
+            CREATE | O_EXCL,
+            0,
+            USER,
+            USER,
+        ));
+        assert_eq!(
+            (existing.err(), missing.err()),
+            (Some(EACCES), Some(EACCES)),
+            "existing {:?}, missing {:?}",
+            existing,
+            missing
+        );
+    }
+
+    #[test]
+    fn o_excl_still_answers_eexist_where_the_caller_can_search() {
+        let mut fs = filesystem();
+        let r = errno(open_path(
+            &mut fs,
+            "disk/pci/ahcid.log",
+            CREATE | O_EXCL,
+            0,
+            USER,
+            USER,
+        ));
+        assert_eq!(r.err(), Some(EEXIST), "{:?}", r);
+    }
+
+    #[test]
+    fn o_creat_on_an_existing_readable_file_still_opens_it() {
+        let mut fs = filesystem();
+        let r = errno(open_path(
+            &mut fs,
+            "disk/pci/ahcid.log",
+            O_CREAT | O_RDONLY,
+            0,
+            USER,
+            USER,
+        ));
+        assert!(r.is_ok(), "{:?}", r);
+    }
 }
