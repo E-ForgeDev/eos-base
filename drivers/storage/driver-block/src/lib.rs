@@ -168,7 +168,18 @@ impl<T: Disk> DiskWrapper<T> {
                     }
 
                     let bytes = self.executor.block_on(disk.read(block, block_bytes))?;
-                    assert_eq!(bytes, block_bytes.len());
+                    // A short block read used to be an assert -- one that aborts the daemon
+                    // inside `DiskScheme::new`, before `daemon.ready()`. It was unreachable only
+                    // while the sizes reaching here were 512 and 4096; `usbscsid` reports
+                    // `transfer_len - residue`, so a USB optical drive with a nonzero CSW residue
+                    // would have hit it once 2048-byte media were parsed. It is an I/O error now,
+                    // and `pt` answers `None`.
+                    if bytes != block_bytes.len() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!("block {block}: read {bytes} of {} bytes", block_bytes.len()),
+                        ));
+                    }
                     Ok(())
                 };
                 let bytes_read = block_read(self.offset, blksize, buf, read_block)?;
@@ -216,7 +227,17 @@ impl<T: Disk> DiskWrapper<T> {
                 return None;
             }
         };
-        let hybrid = partitionlib::has_iso9660_descriptor(device).unwrap_or(false);
+        // The descriptor decides the units. A read error here is NOT "no descriptor": guessing
+        // device blocks for a hybrid image whose block 16 failed would publish its 512-byte-unit
+        // entries four times off the mark -- the exact outcome this path exists to prevent. A
+        // reviewer showed it with a disk that fails only that block.
+        let hybrid = match partitionlib::has_iso9660_descriptor(device) {
+            Ok(hybrid) => hybrid,
+            Err(e) => {
+                log::warn!("block size {block_size} has no GPT reader and the ISO 9660 descriptor could not be read ({e}); the MBR's units are unknown, no partition table");
+                return None;
+            }
+        };
         let unit = if hybrid { 512 } else { bs };
         log::info!(
             "block size {block_size} has no GPT reader; MBR entries taken in {unit}-byte units ({})",
@@ -242,8 +263,10 @@ impl<T: Disk> DiskWrapper<T> {
                     size: len / bs,
                     ..p.clone()
                 }),
+                // `i` counts the entries that survived `mbr.rs`'s validity filter, in table
+                // order -- not the MBR slot, which the table does not carry.
                 None => log::warn!(
-                    "block size {block_size} MBR entry {i} (start {} len {} in {unit}-byte units) is not on a block boundary or reaches past the {disk_bytes}-byte medium; not published",
+                    "block size {block_size} MBR entry {i} of the valid ones (start {} len {} in {unit}-byte units) is not on a block boundary or reaches past the {disk_bytes}-byte medium; not published",
                     p.start_lba, p.size
                 ),
             }
@@ -851,6 +874,10 @@ mod block_size_tests {
     struct MemDisk {
         bytes: Vec<u8>,
         block_size: u32,
+        /// A block whose read answers EIO -- a failed sector on the medium.
+        fail_block: Option<u64>,
+        /// A block whose read returns one byte short -- `usbscsid`'s residue shape.
+        short_block: Option<u64>,
     }
 
     impl MemDisk {
@@ -880,7 +907,12 @@ mod block_size_tests {
                 bytes[32768] = 1;
                 bytes[32769..32774].copy_from_slice(b"CD001");
             }
-            Self { bytes, block_size }
+            Self {
+                bytes,
+                block_size,
+                fail_block: None,
+                short_block: None,
+            }
         }
     }
 
@@ -892,8 +924,14 @@ mod block_size_tests {
             self.bytes.len() as u64
         }
         async fn read(&mut self, block: u64, buffer: &mut [u8]) -> syscall::Result<usize> {
+            if self.fail_block == Some(block) {
+                return Err(syscall::Error::new(syscall::EIO));
+            }
             let at = block as usize * self.block_size as usize;
             buffer.copy_from_slice(&self.bytes[at..at + buffer.len()]);
+            if self.short_block == Some(block) {
+                return Ok(buffer.len() - 1);
+            }
             Ok(buffer.len())
         }
         async fn write(&mut self, block: u64, buffer: &[u8]) -> syscall::Result<usize> {
@@ -1040,6 +1078,37 @@ mod block_size_tests {
         disk.bytes[510] = 0;
         disk.bytes[511] = 0;
         assert_eq!(published_on(disk), None);
+        assert_eq!(logged_for(2048), vec![log::Level::Info]);
+    }
+
+    /// A hybrid image whose MBR reads but whose descriptor block (16) answers EIO must publish
+    /// NOTHING, at Warn -- not guess "native" and publish the 512-byte-unit entries in device
+    /// blocks, four times off the mark. A reviewer's probe found the guess; this pins the refusal.
+    #[test]
+    fn descriptor_read_error_publishes_nothing_at_warn() {
+        let mut disk = MemDisk::with_entries(16 * 1024 * 1024, 2048, &[(0xEF, 2048, 4096)], true);
+        disk.fail_block = Some(16);
+        assert_eq!(published_on(disk), None);
+        assert_eq!(logged_for(2048), vec![log::Level::Warn]);
+    }
+
+    /// A short block read -- `usbscsid` hands back `transfer_len - residue` -- used to trip an
+    /// assert inside `Device::read` and abort the daemon during `DiskScheme::new`. Now `pt`
+    /// answers `None`; the daemon keeps running.
+    #[test]
+    fn short_block_read_is_none_not_a_panic() {
+        let mut disk = MemDisk::with_entries(16 * 1024 * 1024, 2048, &[(0x83, 16, 16)], false);
+        disk.short_block = Some(0);
+        assert_eq!(published_on(disk), None);
+    }
+
+    /// A medium shorter than the descriptor's end is decided from its size, through the daemon's
+    /// own reader (which answers EOVERFLOW past the end): native units, entry published.
+    #[test]
+    fn medium_shorter_than_the_descriptor_is_native() {
+        let disk = MemDisk::with_entries(16 * 1024, 2048, &[(0x83, 1, 4)], false);
+        assert_eq!(published_on(disk), Some(vec![(1, 4)]));
+        assert_eq!(logged_for(2048), vec![log::Level::Info]);
     }
 
     /// The refusal in `pt` covered only the partition probe: a device reporting block size 0

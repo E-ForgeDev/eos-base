@@ -160,7 +160,19 @@ fn iso9660_descriptor_is_recognised() {
     iso[32768] = 1;
     iso[32769..32774].copy_from_slice(b"CD001");
     assert_eq!(
-        has_iso9660_descriptor(&mut std::io::Cursor::new(iso)).unwrap(),
+        has_iso9660_descriptor(&mut std::io::Cursor::new(iso.clone())).unwrap(),
         true
+    );
+    // Any descriptor type at sector 16 counts (a boot record, type 0, may lead the set).
+    iso[32768] = 0;
+    assert_eq!(
+        has_iso9660_descriptor(&mut std::io::Cursor::new(iso.clone())).unwrap(),
+        true
+    );
+    // The identifier alone is not enough: a type byte outside the standard's set is not one.
+    iso[32768] = 9;
+    assert_eq!(
+        has_iso9660_descriptor(&mut std::io::Cursor::new(iso)).unwrap(),
+        false
     );
 }
