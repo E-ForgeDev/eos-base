@@ -337,7 +337,10 @@ mod tests {
         ];
         let wrong = mismatches(&cases, |p| t.fs.resolve(p, 1000, 1000));
         assert!(wrong.is_empty(), "{:#?}", wrong);
-        let as_root = [("secret/inner", Ok(t.inner)), ("secret/sub/deep", Ok(t.deep))];
+        let as_root = [
+            ("secret/inner", Ok(t.inner)),
+            ("secret/sub/deep", Ok(t.deep)),
+        ];
         let wrong = mismatches(&as_root, |p| t.fs.resolve(p, 0, 0));
         assert!(wrong.is_empty(), "{:#?}", wrong);
     }
@@ -365,8 +368,7 @@ mod tests {
             ("", Ok((ROOT, None))),
         ];
         let wrong = mismatches(&cases, |p| {
-            t.fs
-                .resolve_except_last(p, 1000, 1000)
+            t.fs.resolve_except_last(p, 1000, 1000)
                 .map(|(inode, last)| (inode, last.map(str::to_string)))
         });
         assert!(wrong.is_empty(), "{:#?}", wrong);
