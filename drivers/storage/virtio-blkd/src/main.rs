@@ -116,10 +116,22 @@ fn daemon_runner(redox_daemon: daemon::Daemon, pcid_handle: PciFunctionHandle) -
 }
 
 fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> anyhow::Result<()> {
+    let pci_config = pcid_handle.config();
+
+    let mut name = pci_config.func.name();
+    name.push_str("_virtio_blk");
+
+    let scheme_name = format!("disk.{}", name);
+
+    // pcid-spawner starts one virtio-blkd per virtio-blk PCI function, so the logfile is keyed
+    // on the scheme name, the way nvmed keys its own. MEASURED 2026-09-11 (E-OS guest, two
+    // virtio-blk disks, two spawns): under the fixed name "virtio-blkd" both instances wrote to
+    // /scheme/logging/disk/pci/virtio-blkd.log, which then held one instance's two startup
+    // lines; the other instance's lines, stamped earlier, were not in it.
     common::setup_logging(
         "disk",
         "pci",
-        "virtio-blkd",
+        &scheme_name,
         common::output_level(),
         common::file_level(),
     );
@@ -127,8 +139,6 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> anyhow:
     // Double check that we have the right device.
     //
     // 0x1001 - virtio-blk
-    let pci_config = pcid_handle.config();
-
     assert_eq!(pci_config.func.full_device_id.device_id, 0x1001);
     log::info!("virtio-blk: initiating startup sequence :^)");
 
@@ -149,11 +159,6 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> anyhow:
         device_space.capacity(),
         device_space.block_size()
     );
-
-    let mut name = pci_config.func.name();
-    name.push_str("_virtio_blk");
-
-    let scheme_name = format!("disk.{}", name);
 
     let event_queue = event::EventQueue::new().unwrap();
 
