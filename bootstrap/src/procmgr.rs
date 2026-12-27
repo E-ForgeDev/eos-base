@@ -576,6 +576,40 @@ impl RawEventQueue {
     }
 }
 
+/// Whether `name` may be forwarded to the kernel when a process dups one of its thread fds.
+///
+/// An allowlist, so that a request the kernel adds later stays closed until it is reviewed here.
+fn is_forwardable_thread_dup(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"addrspace"
+            | b"current-addrspace"
+            | b"current-filetable"
+            | b"filetable"
+            | b"filetable-binary"
+            | b"mmap-min-addr"
+            | b"open_via_dup"
+            | b"regs/env"
+            | b"regs/float"
+            | b"regs/int"
+            | b"sched-affinity"
+            | b"sighandler"
+            | b"start"
+            | b"status"
+    )
+}
+
+/// Read the six ids of a setresugid call. The buffer belongs to the caller, so neither its length
+/// nor its alignment can be relied on.
+fn parse_ids(raw: &[u8]) -> Option<[u32; 6]> {
+    let raw: &[u8; 24] = raw.try_into().ok()?;
+    let mut ids = [0; 6];
+    for (id, bytes) in ids.iter_mut().zip(raw.chunks_exact(4)) {
+        *id = u32::from_ne_bytes(bytes.try_into().ok()?);
+    }
+    Some(ids)
+}
+
 impl<'a> ProcScheme<'a> {
     pub fn new(auth: FdGuard, queue: &'a RawEventQueue) -> ProcScheme<'a> {
         ProcScheme {
@@ -899,8 +933,10 @@ impl<'a> ProcScheme<'a> {
                 let thread_rc = thread_weak.upgrade().ok_or(Error::new(EOWNERDEAD))?;
                 let thread = thread_rc.borrow();
 
-                // By forwarding all dup calls to the kernel, this fd is now effectively the same
-                // as the underlying fd since that fd can't do anything itself.
+                // Forward to the kernel, but only the names a process may use on its own threads.
+                if !is_forwardable_thread_dup(buf) {
+                    return Err(Error::new(EINVAL));
+                }
                 Ok(OpenResult::OtherScheme {
                     fd: thread.fd.dup(buf)?.take(),
                 })
@@ -1565,10 +1601,7 @@ impl<'a> ProcScheme<'a> {
     }
     fn on_setresugid(&mut self, pid: ProcessId, raw_buf: &[u8]) -> Result<()> {
         let [new_ruid, new_euid, new_suid, new_rgid, new_egid, new_sgid] = {
-            let raw_ids: [u32; 6] = plain::slice_from_bytes::<u32>(raw_buf)
-                .unwrap()
-                .try_into()
-                .map_err(|_| Error::new(EINVAL))?;
+            let raw_ids = parse_ids(raw_buf).ok_or(Error::new(EINVAL))?;
             raw_ids.map(|i| if i == u32::MAX { None } else { Some(i) })
         };
         let mut proc = self
