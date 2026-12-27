@@ -134,8 +134,17 @@ mod tests {
     fn sb_offset_leaves_room_for_the_superblock() {
         for &s in &dev_sizes() {
             let off = sb_offset(s);
-            assert!(off + SB_SIZE <= s, "superblock past the end of a {} byte member", s);
-            assert_eq!(off % SB_SIZE, 0, "superblock unaligned on a {} byte member", s);
+            assert!(
+                off + SB_SIZE <= s,
+                "superblock past the end of a {} byte member",
+                s
+            );
+            assert_eq!(
+                off % SB_SIZE,
+                0,
+                "superblock unaligned on a {} byte member",
+                s
+            );
         }
     }
 
@@ -170,7 +179,9 @@ mod tests {
                     assert!(
                         !may_repair(true, honest, usable, capacity, members.into_iter()),
                         "healthy pair ({}, {}) at block_size {} would rewrite its superblock",
-                        a, b, bs
+                        a,
+                        b,
+                        bs
                     );
                 }
             }
@@ -180,7 +191,11 @@ mod tests {
             pairs, superblocks
         );
         assert!(pairs >= 600_045, "only {} pairs covered", pairs);
-        assert!(superblocks >= 160_297, "only {} superblocks covered", superblocks);
+        assert!(
+            superblocks >= 160_297,
+            "only {} superblocks covered",
+            superblocks
+        );
     }
 
     /// The `R-F54` defect itself: a superblock claiming more than the members hold is clamped.
@@ -235,7 +250,10 @@ mod tests {
         let members = [(16 * MIB, true), (12 * MIB, true)];
         let capacity = capacity_of_active(members.into_iter());
         let usable = clamp_usable(HELD_16, capacity, 512);
-        assert_eq!(usable, HELD_12, "the running array must still be clamped, for safety");
+        assert_eq!(
+            usable, HELD_12,
+            "the running array must still be clamped, for safety"
+        );
         assert!(
             !may_repair(true, HELD_16, usable, capacity, members.into_iter()),
             "a clamp driven by one disagreeing member must never reach a disk"
@@ -267,7 +285,9 @@ mod tests {
                     usable % u64::from(bs),
                     0,
                     "member {} at block_size {} clamped to {}, not a block multiple",
-                    s, bs, usable
+                    s,
+                    bs,
+                    usable
                 );
                 assert!(usable <= capacity);
             }
