@@ -235,6 +235,7 @@ fn handle_scheme<'a>(
                         }
                     },
                     op,
+                    ProcessId(caller.pid),
                     awoken,
                 ),
                 Op::Fpath(mut op) => {
@@ -950,6 +951,9 @@ impl<'a> ProcScheme<'a> {
         &mut self,
         state: VacantEntry<VirtualId, PendingState, DefaultHashBuilder>,
         mut op: OpCall,
+        // Only the pid of the caller is known here. For calls, the kernel puts the caller-supplied
+        // metadata where CallerCtx's uid and gid are read from, so those must not be trusted.
+        caller_pid: ProcessId,
         awoken: &mut VecDeque<VirtualId>,
     ) -> Poll<Response> {
         let id = op.fd();
@@ -1047,7 +1051,7 @@ impl<'a> ProcScheme<'a> {
                         op,
                     )),
                     ProcCall::SetResugid => Ready(Response::new(
-                        self.on_setresugid(fd_pid, payload).map(|()| 0),
+                        self.on_setresugid(caller_pid, fd_pid, payload).map(|()| 0),
                         op,
                     )),
                     ProcCall::Kill | ProcCall::Sigq => {
@@ -1599,18 +1603,33 @@ impl<'a> ProcScheme<'a> {
         }
         // TODO: notify parent's other waiters if ECHILD would now occur?
     }
-    fn on_setresugid(&mut self, pid: ProcessId, raw_buf: &[u8]) -> Result<()> {
+    /// Set the real, effective and saved ids of `pid`, on behalf of `caller_pid`.
+    ///
+    /// Any ids are allowed if either process has effective uid 0. The caller counts because a
+    /// privileged daemon can be handed the proc fd of an unprivileged process in order to elevate
+    /// it, which is how `sudo` and `su` work. Otherwise each id has to be one that the target
+    /// already has.
+    fn on_setresugid(
+        &mut self,
+        caller_pid: ProcessId,
+        pid: ProcessId,
+        raw_buf: &[u8],
+    ) -> Result<()> {
         let [new_ruid, new_euid, new_suid, new_rgid, new_egid, new_sgid] = {
             let raw_ids = parse_ids(raw_buf).ok_or(Error::new(EINVAL))?;
             raw_ids.map(|i| if i == u32::MAX { None } else { Some(i) })
         };
+        let caller_is_root = self
+            .processes
+            .get(&caller_pid)
+            .is_some_and(|caller| caller.borrow().euid == 0);
         let mut proc = self
             .processes
             .get(&pid)
             .ok_or(Error::new(ESRCH))?
             .borrow_mut();
 
-        if proc.euid != 0 {
+        if proc.euid != 0 && !caller_is_root {
             if ![new_ruid, new_euid, new_suid]
                 .iter()
                 .filter_map(|x| *x)
