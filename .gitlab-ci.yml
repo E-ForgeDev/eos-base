@@ -3,6 +3,8 @@ workflow:
   rules:
     # E-OS fork: also run pipelines in the e-os namespace (dev branches vary: eos*, master)
     - if: '$CI_PROJECT_NAMESPACE == "e-os"'
+    # The project was moved here; without this rule no pipeline starts at all.
+    - if: '$CI_PROJECT_NAMESPACE == "e-forgedev-group/eos-systems"'
     - if: '$CI_COMMIT_BRANCH == "main" && $CI_PROJECT_NAMESPACE == "redox-os"'
     - if: '$CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "main"'
 
@@ -30,6 +32,8 @@ i586:
 
 aarch64:
     stage: cross-build
+    # The toolchain in redoxer:latest fails to link here: undefined __aarch64_cas8_acq_rel.
+    image: "redoxos/redoxer:aarch64"
     script:
         - ./check.sh --arch=aarch64
 
