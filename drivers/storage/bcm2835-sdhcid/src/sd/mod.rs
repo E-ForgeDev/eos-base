@@ -782,4 +782,9 @@ impl Disk for SdHostCtrl {
             Err(err) => Err(err),
         }
     }
+
+    async fn flush(&mut self) -> Result<()> {
+        // An SD card's cache is off unless the host enables it, which this driver does not do.
+        Ok(())
+    }
 }

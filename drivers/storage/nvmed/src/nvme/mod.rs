@@ -538,6 +538,25 @@ impl Nvme {
 
         Ok(buf.len())
     }
+
+    /// Commit every completed write of this namespace to non-volatile media.
+    pub async fn namespace_flush(&self, namespace: &NvmeNamespace) -> Result<()> {
+        let comp = self
+            .submit_and_complete_command(1, |cid| NvmeCmd::io_flush(cid, namespace.id))
+            .await;
+
+        let status = comp.status >> 1;
+        if status == 0 {
+            Ok(())
+        } else {
+            log::error!(
+                "flush of namespace {} failed with status {:#x}",
+                namespace.id,
+                status
+            );
+            Err(Error::new(EIO))
+        }
+    }
 }
 
 /// The bounce buffer in [`ThreadCtxt`] is 2 MiB.

@@ -37,6 +37,10 @@ impl Disk for NvmeDisk {
     async fn write(&mut self, block: u64, buffer: &[u8]) -> syscall::Result<usize> {
         self.nvme.namespace_write(&self.ns, block, buffer).await
     }
+
+    async fn flush(&mut self) -> syscall::Result<()> {
+        self.nvme.namespace_flush(&self.ns).await
+    }
 }
 
 fn time_arm(time_handle: &mut File, secs: i64) -> io::Result<()> {

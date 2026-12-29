@@ -182,4 +182,8 @@ impl Disk for DiskATA {
             }
         }
     }
+
+    async fn flush(&mut self) -> Result<()> {
+        self.port.ata_flush(&mut self.clb, &mut self.ctbas)
+    }
 }

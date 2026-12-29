@@ -40,6 +40,12 @@ impl Disk for AnyDisk {
             Self::Atapi(a) => a.write(base, buffer).await,
         }
     }
+    async fn flush(&mut self) -> syscall::Result<()> {
+        match self {
+            Self::Ata(a) => a.flush().await,
+            Self::Atapi(a) => a.flush().await,
+        }
+    }
 }
 
 pub fn disks(base: usize, name: &str) -> (&'static mut HbaMem, Vec<AnyDisk>) {

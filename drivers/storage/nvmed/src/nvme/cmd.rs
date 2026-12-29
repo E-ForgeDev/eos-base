@@ -124,6 +124,17 @@ impl NvmeCmd {
         }
     }
 
+    /// NVM command set, Flush: commit the namespace's volatile write cache. It carries no data,
+    /// and a controller without such a cache completes it successfully.
+    pub fn io_flush(cid: u16, nsid: u32) -> Self {
+        Self {
+            opcode: 0,
+            cid,
+            nsid,
+            ..Default::default()
+        }
+    }
+
     pub fn io_read(cid: u16, nsid: u32, lba: u64, blocks_1: u16, ptr0: u64, ptr1: u64) -> Self {
         Self {
             opcode: 2,

@@ -223,6 +223,37 @@ impl Disk for Raid1Disk {
                 }
             }
         }
+        self.after_member_io(ok, before)?;
+        Ok(buffer.len())
+    }
+
+    async fn flush(&mut self) -> syscall::Result<()> {
+        let before = self.members.iter().filter(|m| m.active).count();
+        let mut ok = 0;
+        for m in self.members.iter_mut() {
+            if !m.active {
+                continue;
+            }
+            match m.file.sync_all() {
+                Ok(()) => ok += 1,
+                Err(err) => {
+                    // The member may have lost writes it had acknowledged, so it is as stale as
+                    // one that refused a write.
+                    eprintln!(
+                        "raid1d: FLUSH FAILED on {}: {} — dropping member, array DEGRADED",
+                        m.path, err
+                    );
+                    m.active = false;
+                }
+            }
+        }
+        self.after_member_io(ok, before)
+    }
+}
+
+impl Raid1Disk {
+    /// Settle an operation that `ok` of the `before` active members completed.
+    fn after_member_io(&mut self, ok: usize, before: usize) -> syscall::Result<()> {
         if ok == 0 {
             return Err(Error::new(EIO));
         }
@@ -243,7 +274,9 @@ impl Disk for Raid1Disk {
             for m in self.members.iter_mut() {
                 if m.active {
                     m.sb.generation = new_gen;
-                    if let Err(err) = write_superblock(&m.file, m.dev_size, &m.sb) {
+                    if let Err(err) = write_superblock(&m.file, m.dev_size, &m.sb)
+                        .and_then(|()| m.file.sync_all())
+                    {
                         eprintln!(
                             "raid1d: degrade-bump superblock write failed on {}: {}",
                             m.path, err
@@ -252,7 +285,7 @@ impl Disk for Raid1Disk {
                 }
             }
         }
-        Ok(buffer.len())
+        Ok(())
     }
 }
 

@@ -508,4 +508,9 @@ impl Disk for AtaDisk {
 
         Ok(count)
     }
+
+    async fn flush(&mut self) -> Result<()> {
+        // `write` ends every chunk with a cache flush, so nothing is left to do here.
+        Ok(())
+    }
 }

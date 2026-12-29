@@ -78,6 +78,10 @@ fn daemon(daemon: daemon::Daemon, pcid_handle: PciFunctionHandle) -> ! {
             let AnyDisk::Ata(a) = self;
             a.write(block, buffer).await
         }
+        async fn flush(&mut self) -> syscall::Result<()> {
+            let AnyDisk::Ata(a) = self;
+            a.flush().await
+        }
         async fn read(&mut self, block: u64, buffer: &mut [u8]) -> syscall::Result<usize> {
             let AnyDisk::Ata(a) = self;
             a.read(block, buffer).await
