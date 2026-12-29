@@ -47,6 +47,7 @@ members = [
 
     "drivers/net/driver-network",
     "drivers/net/e1000d",
+    "drivers/net/igcd",
     "drivers/net/ixgbed",
     "drivers/net/rtl8139d",
     "drivers/net/rtl8168d",

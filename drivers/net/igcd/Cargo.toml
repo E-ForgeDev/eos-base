@@ -1,0 +1,19 @@
+[package]
+name = "igcd"
+description = "Intel I225/I226 2.5 Gigabit and 82576/I210/I350 Gigabit ethernet driver"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+log.workspace = true
+libredox.workspace = true
+redox_event.workspace = true
+redox_syscall.workspace = true
+
+common = { path = "../../common" }
+daemon = { path = "../../../daemon" }
+driver-network = { path = "../driver-network" }
+pcid = { path = "../../pcid" }
+
+[lints]
+workspace = true
