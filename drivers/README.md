@@ -86,6 +86,7 @@
 ### Networking
 
 - [net/e1000d](net/e1000d/) - Intel Gigabit ethernet driver
+- [net/igcd](net/igcd/) - Intel I225/I226 2.5 Gigabit and 82576/I210/I350 Gigabit ethernet driver
 - [net/ixgbed](net/ixgbed/) - Intel 10 Gigabit ethernet driver
 - [net/rtl8139d](net/rtl8139d/), [net/rtl8168d](net/rtl8168d/) - Realtek ethernet drivers
 - [net/virtio-netd](net/virtio-netd/) - VirtIO network device driver
