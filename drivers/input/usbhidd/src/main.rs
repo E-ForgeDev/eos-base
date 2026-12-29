@@ -406,7 +406,9 @@ fn main() -> Result<()> {
     }
 
     let mut endpoint_opt = match endp_int_in_opt {
-        Some((endp_num, _endp_desc)) => match handle.open_endpoint(endp_num as u8) {
+        // xhcid handles one request at a time. A blocking read would keep it from handling those of
+        // all other devices, until this one has something to report.
+        Some((endp_num, _endp_desc)) => match handle.open_endpoint_nonblock(endp_num as u8) {
             Ok(ok) => Some(ok),
             Err(err) => {
                 log::warn!("failed to open endpoint {endp_num}: {err}");
@@ -436,8 +438,15 @@ fn main() -> Result<()> {
         if let Some(endpoint) = &mut endpoint_opt {
             // interrupt transfer
             endpoint
-                .transfer_read(&mut report_buffer)
-                .context("failed to get report")?;
+                .arm_read(report_buffer.len() as u32)
+                .context("failed to request report")?;
+            while endpoint
+                .poll_read(&mut report_buffer)
+                .context("failed to get report")?
+                .is_none()
+            {
+                thread::sleep(time::Duration::from_millis(1));
+            }
         } else {
             // control transfer
             reqs::get_report(

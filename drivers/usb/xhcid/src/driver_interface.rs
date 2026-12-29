@@ -338,6 +338,14 @@ impl PortId {
             u8::try_from((self.route_string & parent_mask) >> parent_shift).unwrap(),
         ))
     }
+
+    /// Whether this port belongs to the hub at port `hub`, or to a hub further behind it.
+    pub fn is_behind(&self, hub: &Self) -> bool {
+        let hub_mask = (1 << (u32::from(hub.hub_depth()) * 4)) - 1;
+        self.root_hub_port_num == hub.root_hub_port_num
+            && self.route_string != hub.route_string
+            && self.route_string & hub_mask == hub.route_string
+    }
 }
 
 impl fmt::Display for PortId {
@@ -555,9 +563,11 @@ impl XhciClientHandle {
         let buf = self.read(path)?;
         Ok(String::from_utf8(buf)?)
     }
-    pub fn attach(&self) -> result::Result<(), XhciClientHandleError> {
+    /// Attaches the device connected to this port, which must be a port of an external hub.
+    /// `speed` is the protocol speed ID of the device.
+    pub fn attach(&self, speed: u8) -> result::Result<(), XhciClientHandleError> {
         let file = self.fd.openat("attach", libredox::flag::O_WRONLY, 0)?;
-        let _bytes_written = file.write(&[])?;
+        let _bytes_written = file.write(&[speed])?;
         Ok(())
     }
     pub fn detach(&self) -> result::Result<(), XhciClientHandleError> {
