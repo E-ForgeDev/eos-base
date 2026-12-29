@@ -1006,11 +1006,11 @@ impl<const N: usize> Xhci<N> {
         let lec = self.cap.lec();
         let log_max_psa_size = self.cap.max_psa_size();
 
-        let port_speed_id = self.ports.lock().unwrap()[port.root_hub_port_index()].speed();
-        let speed_id: &ProtocolSpeed = self.lookup_psiv(port, port_speed_id).ok_or_else(|| {
-            warn!("no speed_id");
-            Error::new(EIO)
-        })?;
+        let speed_id: &ProtocolSpeed = self
+            .port_states
+            .get(&port)
+            .ok_or(Error::new(EBADFD))?
+            .protocol_speed;
 
         {
             let port_state = self.port_states.get(&port).ok_or(Error::new(EBADFD))?;
@@ -1452,12 +1452,16 @@ impl<const N: usize> Xhci<N> {
         Ok((event.completion_code(), bytes_transferred, dma_buf))
     }
     pub async fn get_desc(&self, port_id: PortId, slot: u8) -> Result<DevDesc> {
-        let ports = self.ports.lock().unwrap();
-        let port = ports
-            .get(port_id.root_hub_port_index())
-            .ok_or(Error::new(ENOENT))?;
-        if !port.flags().contains(port::PortFlags::CCS) {
-            return Err(Error::new(ENOENT));
+        {
+            // Must be unlocked before waiting for a transfer: the IRQ reactor also locks the ports,
+            // when it handles a port status change.
+            let ports = self.ports.lock().unwrap();
+            let port = ports
+                .get(port_id.root_hub_port_index())
+                .ok_or(Error::new(ENOENT))?;
+            if !port.flags().contains(port::PortFlags::CCS) {
+                return Err(Error::new(ENOENT));
+            }
         }
 
         let raw_dd = self.fetch_dev_desc(port_id, slot).await?;
@@ -1910,7 +1914,7 @@ impl<const N: usize> Xhci<N> {
     /// This function returns a [Result] containing either:
     ///
     /// - [Handle::Port]     - The handle was opened successfully
-    /// - [ENOENT]           - The scheme is valid, but there is no port associated with the given port_num
+    /// - [ENOENT]           - The scheme is valid, but there is no device at port_num, and it is not a port of an attached hub either
     /// - [EISDIR]           - open() was called on this scheme endpoint, but no directory-specific flags were passed to open
     fn open_handle_port(&self, port_num: PortId, flags: usize) -> Result<Handle> {
         // The != here is unintuitive. You would assume that you could do
@@ -1919,16 +1923,21 @@ impl<const N: usize> Xhci<N> {
         if (flags & O_DIRECTORY != 0) || (flags & O_STAT != 0) {
             let mut contents = Vec::new();
 
-            write!(contents, "descriptors\nendpoints\n").unwrap();
+            let slot = self.port_states.get(&port_num).map(|state| state.slot);
+            if let Some(slot) = slot {
+                write!(contents, "descriptors\nendpoints\n").unwrap();
 
-            if self.slot_state(
-                self.port_states
-                    .get(&port_num)
-                    .ok_or(Error::new(ENOENT))?
-                    .slot as usize,
-            ) != SlotState::Configured as u8
-            {
-                write!(contents, "configure\n").unwrap();
+                if self.slot_state(slot as usize) != SlotState::Configured as u8 {
+                    write!(contents, "configure\n").unwrap();
+                }
+            } else {
+                // The driver of a hub needs the directory of a port of the hub to attach the device
+                // that is connected to it.
+                let (hub, _) = port_num.parent().ok_or(Error::new(ENOENT))?;
+                if !self.port_states.contains_key(&hub) {
+                    return Err(Error::new(ENOENT));
+                }
+                write!(contents, "attach\n").unwrap();
             }
 
             Ok(Handle::Port(port_num, contents))
@@ -2381,8 +2390,8 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
                 Ok(buf.len())
             }
             &mut Handle::AttachDevice(port_num) => {
-                //TODO: accept some arguments in buffer?
-                block_on(self.attach_device(port_num))?;
+                // The driver of a hub writes the speed of the device.
+                block_on(self.attach_device(port_num, buf.first().copied()))?;
                 Ok(buf.len())
             }
             &mut Handle::DetachDevice(port_num) => {

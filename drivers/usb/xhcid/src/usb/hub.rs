@@ -184,4 +184,30 @@ impl HubPortStatus {
             Self::V3(x) => x.contains(HubPortStatusV3::ENABLE),
         }
     }
+
+    pub fn is_connection_changed(&self) -> bool {
+        match self {
+            Self::V2(x) => x.contains(HubPortStatusV2::CONNECTION_CHANGED),
+            Self::V3(x) => x.contains(HubPortStatusV3::CONNECTION_CHANGED),
+        }
+    }
+
+    pub fn is_reset_changed(&self) -> bool {
+        match self {
+            Self::V2(x) => x.contains(HubPortStatusV2::RESET_CHANGED),
+            Self::V3(x) => x.contains(HubPortStatusV3::RESET_CHANGED),
+        }
+    }
+
+    /// The default xHCI protocol speed ID of the connected device. Only valid while the port is
+    /// enabled.
+    pub fn speed_id(&self) -> u8 {
+        match self {
+            Self::V2(x) if x.contains(HubPortStatusV2::LOW_SPEED) => 2,
+            Self::V2(x) if x.contains(HubPortStatusV2::HIGH_SPEED) => 3,
+            Self::V2(_) => 1,
+            //TODO: SuperSpeedPlus, which is only reported in the extended port status
+            Self::V3(_) => 4,
+        }
+    }
 }

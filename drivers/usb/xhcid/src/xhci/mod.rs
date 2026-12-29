@@ -9,6 +9,7 @@
 //! The standard can be found [here](https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/extensible-host-controler-interface-usb-xhci.pdf).
 //! The standard is referenced frequently throughout this documentation. The acronyms used for specific
 //! documents are specified in the crate-level documentation.
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::convert::TryFrom;
 use std::fs::{self, File};
@@ -16,7 +17,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
 use std::{mem, process, slice, thread};
-use syscall::error::{Error, Result, EBADF, EBADMSG, EIO, ENOENT};
+use syscall::error::{Error, Result, EBADF, EBADMSG, EINVAL, EIO, ENOENT};
 use syscall::{EAGAIN, PAGE_SIZE};
 
 use chashmap::CHashMap;
@@ -332,7 +333,7 @@ struct PortState<const N: usize> {
     slot: u8,
     protocol_speed: &'static ProtocolSpeed,
     cfg_idx: Option<u8>,
-    input_context: Mutex<Dma<InputContext<N>>>,
+    input_context: Arc<Mutex<Dma<InputContext<N>>>>,
     dev_desc: Option<DevDesc>,
     endpoint_states: BTreeMap<EndpNum, EndpointState>,
 }
@@ -871,151 +872,210 @@ impl<const N: usize> Xhci<N> {
         Self::alloc_dma_zeroed_unsized_raw(self.cap.ac64(), count)
     }
 
-    pub async fn attach_device(&self, port_id: PortId) -> syscall::Result<()> {
+    /// Attaches the device connected to `port_id` and starts drivers for it.
+    ///
+    /// `hub_speed` is the protocol speed ID that the parent hub reported for the device. It must be
+    /// given for ports of external hubs, since the port registers of the xHC only tell the speed of
+    /// the hub that is connected to the root hub.
+    pub async fn attach_device(
+        &self,
+        port_id: PortId,
+        hub_speed: Option<u8>,
+    ) -> syscall::Result<()> {
         if self.port_states.contains_key(&port_id) {
             debug!("Already contains port {}", port_id);
             return Err(syscall::Error::new(EAGAIN));
         }
 
-        let (data, state, speed, flags) = {
-            let port = &self.ports.lock().unwrap()[port_id.root_hub_port_index()];
+        let (data, state, root_speed, flags) = {
+            let ports = self.ports.lock().unwrap();
+            let port = ports
+                .get(port_id.root_hub_port_index())
+                .ok_or(Error::new(ENOENT))?;
             (port.read(), port.state(), port.speed(), port.flags())
         };
 
         debug!(
             "XHCI Port {}: {:X}, State {}, Speed {}, Flags {:?}",
-            port_id, data, state, speed, flags
+            port_id, data, state, root_speed, flags
         );
 
-        if flags.contains(port::PortFlags::CCS) {
-            let slot_ty = match self.supported_protocol(port_id) {
-                Some(protocol) => protocol.proto_slot_ty(),
-                None => {
-                    warn!("Failed to find supported protocol information for port");
-                    0
-                }
-            };
-
-            debug!("Slot type: {}", slot_ty);
-            debug!("Enabling slot.");
-            let slot = match self.enable_port_slot(slot_ty).await {
-                Ok(ok) => ok,
-                Err(err) => {
-                    error!("Failed to enable slot for port {}: {}", port_id, err);
-                    return Err(err);
-                }
-            };
-
-            debug!("Enabled port {}, which the xHC mapped to {}", port_id, slot);
-
-            //TODO: get correct speed for child devices
-            let protocol_speed = self
-                .lookup_psiv(port_id, speed)
-                .expect("Failed to retrieve speed ID");
-
-            let mut input = unsafe { self.alloc_dma_zeroed::<InputContext<N>>()? };
-
-            debug!("Attempting to address the device");
-            let mut ring = match self
-                .address_device(&mut input, port_id, slot_ty, slot, protocol_speed, speed)
-                .await
-            {
-                Ok(device_ring) => device_ring,
-                Err(err) => {
-                    error!("Failed to address device for port {}: `{}`", port_id, err);
-                    return Err(err);
-                }
-            };
-
-            debug!("Addressed device");
-
-            // TODO: Should the descriptors be cached in PortState, or refetched?
-
-            let mut port_state = PortState {
-                slot,
-                protocol_speed,
-                input_context: Mutex::new(input),
-                dev_desc: None,
-                cfg_idx: None,
-                endpoint_states: std::iter::once((
-                    EndpNum::new(0),
-                    EndpointState {
-                        transfer: RingOrStreams::Ring(ring),
-                        driver_if_state: EndpIfState::Init,
-                    },
-                ))
-                .collect::<BTreeMap<_, _>>(),
-            };
-            self.port_states.insert(port_id, port_state);
-            debug!("Got port states!");
-
-            // Ensure correct packet size is used
-            let dev_desc_8_byte = self.fetch_dev_desc_8_byte(port_id, slot).await?;
-            {
-                let mut port_state = self.port_states.get_mut(&port_id).unwrap();
-
-                let mut input = port_state.input_context.lock().unwrap();
-
-                match self
-                    .update_max_packet_size(&mut *input, slot, dev_desc_8_byte)
-                    .await
-                {
-                    Ok(()) => {}
-                    Err(err) => {
-                        error!(
-                            "Failed to update max packet size for port {}: `{}`",
-                            port_id, err
-                        );
-                        return Err(err);
-                    }
-                }
-            }
-
-            debug!("Got the 8 byte dev descriptor: {:X?}", dev_desc_8_byte);
-
-            let dev_desc = match self.get_desc(port_id, slot).await {
-                Ok(ok) => {
-                    debug!("Got the full device descriptor!");
-                    ok
-                }
-                Err(err) => {
-                    error!(
-                        "Failed to get full device descriptor for port {}: `{}`",
-                        port_id, err
-                    );
-                    return Err(err);
-                }
-            };
-            self.port_states.get_mut(&port_id).unwrap().dev_desc = Some(dev_desc);
-
-            debug!("Got the port states again!");
-            {
-                let mut port_state = self.port_states.get_mut(&port_id).unwrap();
-
-                let mut input = port_state.input_context.lock().unwrap();
-                debug!("Got the input context!");
-                let dev_desc = port_state.dev_desc.as_ref().unwrap();
-
-                self.update_default_control_pipe(&mut *input, slot, dev_desc)
-                    .await?;
-            }
-
-            debug!("Updated the default control pipe");
-
-            match self.spawn_drivers(port_id) {
-                Ok(()) => (),
-                Err(err) => {
-                    error!("Failed to spawn driver for port {}: `{}`", port_id, err)
-                }
-            }
-        } else {
+        if !flags.contains(port::PortFlags::CCS) {
             warn!("Attempted to attach a device that didnt have CCS=1");
+            return Ok(());
+        }
+
+        let speed = if port_id.parent().is_some() {
+            hub_speed.ok_or(Error::new(EINVAL))?
+        } else {
+            root_speed
+        };
+        let protocol_speed = self.lookup_psiv(port_id, speed).ok_or_else(|| {
+            error!("Unknown speed ID {} for port {}", speed, port_id);
+            Error::new(EIO)
+        })?;
+
+        let slot_ty = match self.supported_protocol(port_id) {
+            Some(protocol) => protocol.proto_slot_ty(),
+            None => {
+                warn!("Failed to find supported protocol information for port");
+                0
+            }
+        };
+
+        debug!("Slot type: {}", slot_ty);
+        debug!("Enabling slot.");
+        let slot = match self.enable_port_slot(slot_ty).await {
+            Ok(ok) => ok,
+            Err(err) => {
+                error!("Failed to enable slot for port {}: {}", port_id, err);
+                return Err(err);
+            }
+        };
+
+        debug!("Enabled port {}, which the xHC mapped to {}", port_id, slot);
+
+        if let Err(err) = self
+            .init_device(port_id, slot, slot_ty, protocol_speed, speed)
+            .await
+        {
+            // Release everything, so that attaching the device can be tried again.
+            self.port_states.remove(&port_id);
+            if let Err(err) = self.disable_port_slot(slot).await {
+                warn!("Failed to disable slot {}: {}", slot, err);
+            }
+            return Err(err);
+        }
+
+        match self.spawn_drivers(port_id) {
+            Ok(()) => (),
+            Err(err) => {
+                error!("Failed to spawn driver for port {}: `{}`", port_id, err)
+            }
         }
 
         Ok(())
     }
 
+    /// Addresses the device in a newly enabled slot, and reads its descriptors.
+    async fn init_device(
+        &self,
+        port_id: PortId,
+        slot: u8,
+        slot_ty: u8,
+        protocol_speed: &'static ProtocolSpeed,
+        speed: u8,
+    ) -> Result<()> {
+        let mut input = unsafe { self.alloc_dma_zeroed::<InputContext<N>>()? };
+
+        debug!("Attempting to address the device");
+        let ring = match self
+            .address_device(&mut input, port_id, slot_ty, slot, protocol_speed, speed)
+            .await
+        {
+            Ok(device_ring) => device_ring,
+            Err(err) => {
+                error!("Failed to address device for port {}: `{}`", port_id, err);
+                return Err(err);
+            }
+        };
+
+        debug!("Addressed device");
+
+        // TODO: Should the descriptors be cached in PortState, or refetched?
+
+        // The IRQ reactor needs `port_states` to complete transfers, so no guard for it may be held
+        // while waiting for one. That is why the input context is shared.
+        let input_context = Arc::new(Mutex::new(input));
+
+        let port_state = PortState {
+            slot,
+            protocol_speed,
+            input_context: Arc::clone(&input_context),
+            dev_desc: None,
+            cfg_idx: None,
+            endpoint_states: std::iter::once((
+                EndpNum::new(0),
+                EndpointState {
+                    transfer: RingOrStreams::Ring(ring),
+                    driver_if_state: EndpIfState::Init,
+                },
+            ))
+            .collect::<BTreeMap<_, _>>(),
+        };
+        self.port_states.insert(port_id, port_state);
+        debug!("Got port states!");
+
+        // Ensure correct packet size is used
+        let dev_desc_8_byte = self.fetch_dev_desc_8_byte(port_id, slot).await?;
+        if let Err(err) = self
+            .update_max_packet_size(&mut input_context.lock().unwrap(), slot, dev_desc_8_byte)
+            .await
+        {
+            error!(
+                "Failed to update max packet size for port {}: `{}`",
+                port_id, err
+            );
+            return Err(err);
+        }
+
+        debug!("Got the 8 byte dev descriptor: {:X?}", dev_desc_8_byte);
+
+        let dev_desc = match self.get_desc(port_id, slot).await {
+            Ok(ok) => {
+                debug!("Got the full device descriptor!");
+                ok
+            }
+            Err(err) => {
+                error!(
+                    "Failed to get full device descriptor for port {}: `{}`",
+                    port_id, err
+                );
+                return Err(err);
+            }
+        };
+
+        self.update_default_control_pipe(&mut input_context.lock().unwrap(), slot, &dev_desc)
+            .await?;
+
+        debug!("Updated the default control pipe");
+
+        self.port_states
+            .get_mut(&port_id)
+            .ok_or(Error::new(ENOENT))?
+            .dev_desc = Some(dev_desc);
+
+        Ok(())
+    }
+
+    /// Detaches the device at `port_id`, and if it is a hub, all devices behind it.
     pub async fn detach_device(&self, port_id: PortId) -> Result<bool> {
+        // Kill the driver of the hub first, or it could attach the devices again.
+        self.kill_drivers(port_id);
+
+        // CHashMap has no iterator, but this visits all entries
+        let children = RefCell::new(Vec::new());
+        self.port_states.retain(|child_id, _| {
+            if child_id.is_behind(&port_id) {
+                children.borrow_mut().push(*child_id);
+            }
+            true
+        });
+        let mut children = children.into_inner();
+        // Farthest devices first
+        children.sort_by_key(|child_id| std::cmp::Reverse(child_id.hub_depth()));
+
+        for child_id in children {
+            self.kill_drivers(child_id);
+            if let Err(err) = self.remove_device(child_id).await {
+                warn!("failed to detach port {}: {}", child_id, err);
+            }
+        }
+
+        self.remove_device(port_id).await
+    }
+
+    fn kill_drivers(&self, port_id: PortId) {
         if let Some(children) = self.drivers.remove(&port_id) {
             for mut child in children {
                 info!("killing driver process {} for port {}", child.id(), port_id);
@@ -1062,7 +1122,9 @@ impl<const N: usize> Xhci<N> {
                 }
             }
         }
+    }
 
+    async fn remove_device(&self, port_id: PortId) -> Result<bool> {
         if let Some(state) = self.port_states.remove(&port_id) {
             debug!("disabling port slot {} for port {}", state.slot, port_id);
             let result = self.disable_port_slot(state.slot).await.and(Ok(true));
@@ -1070,6 +1132,12 @@ impl<const N: usize> Xhci<N> {
                 "disabled port slot {} for port {} with result: {:?}",
                 state.slot, port_id, result
             );
+            // The xHC no longer uses the buffers. A read that is still pending must not be mistaken
+            // for one of the next device at this port.
+            self.pending_reads
+                .lock()
+                .unwrap()
+                .retain(|(pending_port_id, _), _| *pending_port_id != port_id);
             result
         } else {
             debug!(
@@ -1149,6 +1217,31 @@ impl<const N: usize> Xhci<N> {
         Ok(())
     }
 
+    /// Finds the slot ID of the hub that the slot context of a device has to refer to, and the port
+    /// of that hub that leads to the device.
+    fn parent_hub(&self, port: PortId, protocol_speed: &ProtocolSpeed) -> Option<(u8, u8)> {
+        if protocol_speed.is_highspeed() {
+            // Neither uses a transaction translator, nor a SuperSpeed hub.
+            return None;
+        }
+        let needs_translator = protocol_speed.is_lowspeed() || protocol_speed.is_fullspeed();
+
+        let mut child = port;
+        while let Some((hub, port_num)) = child.parent() {
+            let Some(hub_state) = self.port_states.get(&hub) else {
+                warn!("port {} missing parent port {} state", port, hub);
+                return None;
+            };
+            // Low and full speed devices use the translator of the closest high speed hub, which
+            // may not be the hub they are connected to.
+            if !needs_translator || hub_state.protocol_speed.is_highspeed() {
+                return Some((hub_state.slot, port_num));
+            }
+            child = hub;
+        }
+        None
+    }
+
     pub async fn address_device(
         &self,
         input_context: &mut Dma<InputContext<N>>,
@@ -1159,34 +1252,9 @@ impl<const N: usize> Xhci<N> {
         speed: u8,
     ) -> Result<Ring> {
         // Collect MTT, parent port number, parent slot ID
-        let mut mtt = false;
-        let mut parent_hub_slot_id = 0u8;
-        let mut parent_port_num = 0u8;
-        if let Some((parent_port, port_num)) = port.parent() {
-            match self.port_states.get(&parent_port) {
-                Some(parent_state) => {
-                    // parent info must be supplied if:
-                    let mut needs_parent_info = false;
-                    // 1. the device is low or full speed and connected through a high speed hub
-                    //TODO: determine device speed (speed is not accurate as it comes from the port)
-                    // 2. the device is superspeed and connected through a higher rank hub
-                    //TODO: determine device speed (speed is not accurate as it comes from the port)
-                    // For now, this is just set to true to force things to work
-                    needs_parent_info = true;
-                    if needs_parent_info {
-                        parent_hub_slot_id = parent_state.slot;
-                        parent_port_num = port_num;
-                    }
-                    info!(
-                        "port {} parent_hub_slot_id {} parent_port_num {}",
-                        port, parent_hub_slot_id, parent_port_num
-                    );
-                }
-                None => {
-                    warn!("port {} missing parent port {} state", port, parent_port);
-                }
-            }
-        }
+        let mtt = false;
+        let (parent_hub_slot_id, parent_port_num) =
+            self.parent_hub(port, protocol_speed).unwrap_or((0, 0));
 
         let mut ring = Ring::new::<N>(self.cap.ac64(), 16, true)?;
 

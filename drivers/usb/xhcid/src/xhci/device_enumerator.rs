@@ -107,7 +107,7 @@ impl<const N: usize> DeviceEnumerator<N> {
                     }
                 }
 
-                let result = futures::executor::block_on(self.hci.attach_device(port_id));
+                let result = futures::executor::block_on(self.hci.attach_device(port_id, None));
                 match result {
                     Ok(_) => {
                         info!("Device on port {} was attached", port_id);
