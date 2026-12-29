@@ -101,6 +101,11 @@ impl Disk for LiveDisk {
         }
         Ok(buffer.len())
     }
+
+    async fn flush(&mut self) -> syscall::Result<()> {
+        // Writes live in RAM and never survive a power cut.
+        Ok(())
+    }
 }
 
 fn main() {

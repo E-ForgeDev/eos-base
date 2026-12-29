@@ -150,4 +150,9 @@ impl Disk for DiskATAPI {
     async fn write(&mut self, _block: u64, _buffer: &[u8]) -> Result<usize> {
         Err(Error::new(EBADF)) // TODO: Implement writing
     }
+
+    async fn flush(&mut self) -> Result<()> {
+        // Nothing is ever written, so there is nothing to flush.
+        Ok(())
+    }
 }

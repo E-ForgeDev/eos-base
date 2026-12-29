@@ -13,6 +13,7 @@ use super::fis::{FisRegH2D, FisType};
 
 const ATA_CMD_READ_DMA_EXT: u8 = 0x25;
 const ATA_CMD_WRITE_DMA_EXT: u8 = 0x35;
+const ATA_CMD_FLUSH_CACHE_EXT: u8 = 0xEA;
 const ATA_CMD_IDENTIFY: u8 = 0xEC;
 const ATA_CMD_IDENTIFY_PACKET: u8 = 0xA1;
 const ATA_CMD_PACKET: u8 = 0xA0;
@@ -31,6 +32,8 @@ const HBA_SIG_PM: u32 = 0x96690101;
 const HBA_SIG_SEMB: u32 = 0xC33C0101;
 
 const TIMEOUT: Duration = Duration::new(5, 0);
+/// ATA allows a cache flush to take longer than 30 seconds.
+const FLUSH_TIMEOUT: Duration = Duration::new(60, 0);
 
 #[derive(Debug)]
 pub enum HbaPortType {
@@ -318,6 +321,34 @@ impl HbaPort {
             cmdfis.countl.write(sectors as u8);
             cmdfis.counth.write((sectors >> 8) as u8);
         })
+    }
+
+    /// Commit the drive's volatile write cache. The EXT form belongs to the 48-bit command set,
+    /// which `ata_dma` already requires.
+    pub fn ata_flush(
+        &mut self,
+        clb: &mut Dma<[HbaCmdHeader; 32]>,
+        ctbas: &mut [Dma<HbaCmdTable>; 32],
+    ) -> Result<()> {
+        let slot = self
+            .ata_start(clb, ctbas, |cmdheader, cmdfis, _prdt_entries, _acmd| {
+                // No data; the header still holds the entry count of the slot's last command.
+                cmdheader.prdtl.write(0);
+
+                cmdfis.pm.write(1 << 7);
+                cmdfis.command.write(ATA_CMD_FLUSH_CACHE_EXT);
+                cmdfis.device.write(0);
+            })?
+            .ok_or(Error::new(EIO))?;
+
+        let timeout = Timeout::new(FLUSH_TIMEOUT);
+        while self.ata_running(slot) {
+            timeout.run().map_err(|()| {
+                log::error!("HBA ata_flush timeout");
+                Error::new(EIO)
+            })?;
+        }
+        self.ata_stop(slot)
     }
 
     /// Send ATAPI packet

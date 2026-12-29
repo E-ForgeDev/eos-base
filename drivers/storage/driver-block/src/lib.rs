@@ -77,6 +77,13 @@ pub trait Disk {
     // FIXME maybe only operate on a single block worth of data?
     async fn read(&mut self, block: u64, buffer: &mut [u8]) -> syscall::Result<usize>;
     async fn write(&mut self, block: u64, buffer: &[u8]) -> syscall::Result<usize>;
+
+    /// Make every write that has already completed durable, so that it survives a power cut.
+    ///
+    /// A drive acknowledges a write once it is in its volatile cache and may commit cached blocks
+    /// in any order. This is the only thing a filesystem can use to order its writes, so an error
+    /// must be reported. There is no default on purpose: a driver that cannot flush has to say so.
+    async fn flush(&mut self) -> syscall::Result<()>;
 }
 
 impl<T: Disk + ?Sized> Disk for Box<T> {
@@ -94,6 +101,10 @@ impl<T: Disk + ?Sized> Disk for Box<T> {
 
     async fn write(&mut self, block: u64, buffer: &[u8]) -> syscall::Result<usize> {
         (**self).write(block, buffer).await
+    }
+
+    async fn flush(&mut self) -> syscall::Result<()> {
+        (**self).flush().await
     }
 }
 
@@ -440,6 +451,11 @@ impl<T: Disk> DiskWrapper<T> {
 
         let abs_block = self.abs_block(part_num, block)?;
         self.disk.write(abs_block, buf).await
+    }
+
+    /// Flush the whole device; the cache is not divided by partition.
+    pub async fn flush(&mut self) -> syscall::Result<()> {
+        self.disk.flush().await
     }
 }
 
@@ -839,6 +855,18 @@ impl<T: Disk> SchemeAsync for DiskSchemeInner<T> {
         }
     }
 
+    // Without this the scheme default answers Ok(()) and nothing reaches the drive.
+    async fn fsync(&mut self, id: usize, _ctx: &CallerCtx) -> Result<()> {
+        match *self.handles.get(id)? {
+            Handle::List(_) => Ok(()),
+            Handle::Disk(number) | Handle::Partition(number, _) => {
+                let disk = self.disks.get_mut(&number).ok_or(Error::new(EBADF))?;
+                disk.flush().await
+            }
+            Handle::SchemeRoot => Err(Error::new(EBADF)),
+        }
+    }
+
     async fn fsize(&mut self, id: usize, _ctx: &CallerCtx) -> Result<u64> {
         Ok(match *self.handles.get_mut(id)? {
             Handle::List(ref handle) => handle.len() as u64,
@@ -945,6 +973,9 @@ mod block_size_tests {
             let at = block as usize * self.block_size as usize;
             self.bytes[at..at + buffer.len()].copy_from_slice(buffer);
             Ok(buffer.len())
+        }
+        async fn flush(&mut self) -> syscall::Result<()> {
+            Ok(())
         }
     }
 

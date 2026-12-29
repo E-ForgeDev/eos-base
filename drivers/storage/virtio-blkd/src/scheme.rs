@@ -11,6 +11,7 @@ use crate::BlockVirtRequest;
 trait BlkExtension {
     async fn read(&self, block: u64, target: &mut [u8]) -> usize;
     async fn write(&self, block: u64, target: &[u8]) -> usize;
+    async fn flush(&self) -> syscall::Result<()>;
 }
 
 impl BlkExtension for Queue<'_> {
@@ -71,16 +72,45 @@ impl BlkExtension for Queue<'_> {
 
         target.len()
     }
+
+    async fn flush(&self) -> syscall::Result<()> {
+        let req = Dma::new(BlockVirtRequest {
+            ty: BlockRequestTy::Flush,
+            reserved: 0,
+            sector: 0,
+        })
+        .unwrap();
+        let status = Dma::new(u8::MAX).unwrap();
+
+        let chain = ChainBuilder::new()
+            .chain(Buffer::new(&req))
+            .chain(Buffer::new(&status).flags(DescriptorFlags::WRITE_ONLY))
+            .build();
+
+        self.send(chain).await;
+        match *status {
+            0 => Ok(()),
+            status => {
+                log::error!("virtio-blk: flush failed with status {status}");
+                Err(syscall::Error::new(syscall::EIO))
+            }
+        }
+    }
 }
 
 pub(crate) struct VirtioDisk<'a> {
     queue: Arc<Queue<'a>>,
     cfg: BlockDeviceConfig,
+    can_flush: bool,
 }
 
 impl<'a> VirtioDisk<'a> {
-    pub(crate) fn new(queue: Arc<Queue<'a>>, cfg: BlockDeviceConfig) -> Self {
-        Self { queue, cfg }
+    pub(crate) fn new(queue: Arc<Queue<'a>>, cfg: BlockDeviceConfig, can_flush: bool) -> Self {
+        Self {
+            queue,
+            cfg,
+            can_flush,
+        }
     }
 }
 
@@ -120,5 +150,14 @@ impl driver_block::Disk for VirtioDisk<'_> {
     async fn write(&mut self, block: u64, buffer: &[u8]) -> syscall::Result<usize> {
         let sector = block * self.sectors_per_block();
         Ok(self.queue.write(sector, buffer).await)
+    }
+
+    async fn flush(&mut self) -> syscall::Result<()> {
+        // A device that does not offer VIRTIO_BLK_F_FLUSH has no volatile cache to flush.
+        if self.can_flush {
+            self.queue.flush().await
+        } else {
+            Ok(())
+        }
     }
 }

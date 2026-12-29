@@ -84,10 +84,14 @@ impl BlockDeviceConfig {
     }
 }
 
+/// The device has a volatile write cache and accepts [`BlockRequestTy::Flush`].
+const VIRTIO_BLK_F_FLUSH: u32 = 9;
+
 #[repr(u32)]
 pub enum BlockRequestTy {
     In = 0,
     Out = 1,
+    Flush = 4,
 }
 
 const_assert_eq!(core::mem::size_of::<BlockRequestTy>(), 4);
@@ -143,6 +147,10 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> anyhow:
     log::info!("virtio-blk: initiating startup sequence :^)");
 
     let device = virtio_core::probe_device(&mut pcid_handle)?;
+    let can_flush = device.transport.check_device_feature(VIRTIO_BLK_F_FLUSH);
+    if can_flush {
+        device.transport.ack_driver_feature(VIRTIO_BLK_F_FLUSH);
+    }
     device.transport.finalize_features();
 
     let queue = device
@@ -171,7 +179,7 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> anyhow:
     let mut scheme = DiskScheme::new(
         Some(daemon),
         scheme_name,
-        BTreeMap::from([(0, VirtioDisk::new(queue, device_space))]),
+        BTreeMap::from([(0, VirtioDisk::new(queue, device_space, can_flush))]),
         &driver_block::FuturesExecutor,
     );
 
