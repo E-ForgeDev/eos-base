@@ -1392,12 +1392,15 @@ impl<const N: usize> Xhci<N> {
 
         let stream_id = 1u16;
 
-        let mut bytes_left = dma_buf.as_ref().map(|buf| buf.len()).unwrap_or(0);
+        let bytes_total = dma_buf.as_ref().map(|buf| buf.len()).unwrap_or(0);
+        let mut bytes_left = bytes_total;
 
         drop(port_state);
 
         let future =
             self.execute_transfer_arm(port_num, endp_num, stream_id, move |trb, cycle| {
+                // Each TRB continues where the previous one ended
+                let offset = (bytes_total - bytes_left) as u64;
                 let len = cmp::min(bytes_left, max_transfer_size as usize) as u32;
 
                 // set the interrupt on completion (IOC) flag for the last trb.
@@ -1409,7 +1412,7 @@ impl<const N: usize> Xhci<N> {
                 let isp = true;
                 let bei = false;
                 trb.normal(
-                    buffer,
+                    buffer + offset,
                     len,
                     cycle,
                     estimated_td_size,

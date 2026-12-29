@@ -221,6 +221,33 @@ impl Write16 {
 
 #[repr(C, packed)]
 #[derive(Clone, Copy, Debug)]
+pub struct SyncCache10 {
+    pub opcode: u8,
+    pub a: u8,
+    pub lba: u32, // big endian
+    pub group_num: u8,
+    pub block_count: u16, // big endian
+    pub control: u8,
+}
+unsafe impl plain::Plain for SyncCache10 {}
+
+impl SyncCache10 {
+    /// A block count of zero means everything from the LBA to the end of the medium, so this is
+    /// the whole disk. IMMED (bit 1 of `a`) is clear: the status comes when the data is durable.
+    pub const fn whole_disk() -> Self {
+        Self {
+            opcode: Opcode::SyncCache10 as u8,
+            a: 0,
+            lba: 0,
+            group_num: 0,
+            block_count: 0,
+            control: 0,
+        }
+    }
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy, Debug)]
 pub struct ModeSense6 {
     pub opcode: u8,
     pub a: u8,

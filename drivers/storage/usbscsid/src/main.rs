@@ -182,9 +182,9 @@ impl Disk for UsbDisk<'_> {
     }
 
     async fn flush(&mut self) -> syscall::Result<()> {
-        // TODO: send SYNCHRONIZE CACHE. Until then a USB drive with a volatile write cache gets no
-        // ordering, exactly as before `Disk::flush` existed. An error here would make every
-        // RedoxFS commit on a USB drive fail.
-        Ok(())
+        self.scsi.sync_cache(self.protocol).map_err(|err| {
+            eprintln!("usbscsid: FLUSH IO ERROR: {err}");
+            Error::new(EIO)
+        })
     }
 }
