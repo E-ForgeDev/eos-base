@@ -16,11 +16,18 @@ pub struct Scsi {
     data_buffer: Vec<u8>,
     pub block_size: u32,
     pub block_count: u64,
+    /// The device has rejected SYNCHRONIZE CACHE as unknown
+    no_sync_cache: bool,
 }
 
 const INQUIRY_CMD_LEN: u8 = 6;
 const REPORT_SUPP_OPCODES_CMD_LEN: u8 = 12;
 const REQUEST_SENSE_CMD_LEN: u8 = 6;
+const SYNC_CACHE10_CMD_LEN: u8 = 10;
+/// Fixed format sense data without the additional bytes
+const SENSE_LEN: u8 = 18;
+/// A device may report several unit attentions, one per command
+const SYNC_CACHE_TRIES: usize = 4;
 const MIN_INQUIRY_ALLOC_LEN: u16 = 5;
 const MIN_REPORT_SUPP_OPCODES_ALLOC_LEN: u32 = 4;
 
@@ -35,6 +42,9 @@ pub enum ScsiError {
 
     #[error("overflow")]
     Overflow(&'static str),
+
+    #[error("SYNCHRONIZE CACHE failed: {0:?}")]
+    SyncCache(cmds::SenseKey),
 }
 
 impl Scsi {
@@ -49,6 +59,7 @@ impl Scsi {
             data_buffer: Vec::new(),
             block_size: 0,
             block_count: 0,
+            no_sync_cache: false,
         };
 
         // Get the max length that the device supports, of the Standard Inquiry Data.
@@ -166,6 +177,42 @@ impl Scsi {
         ))
     }
 
+    /// Make every completed write durable.
+    ///
+    /// Simple devices do not know the command. They have no write cache that could be flushed, or
+    /// at least no way to do it, so that is not an error.
+    pub fn sync_cache(&mut self, protocol: &mut dyn Protocol) -> Result<()> {
+        if self.no_sync_cache {
+            return Ok(());
+        }
+        let mut sense_key = cmds::SenseKey::NoSense;
+        for _ in 0..SYNC_CACHE_TRIES {
+            *self.cmd_sync_cache10() = cmds::SyncCache10::whole_disk();
+            let status = protocol.send_command(
+                &self.command_buffer[..SYNC_CACHE10_CMD_LEN as usize],
+                DeviceReqData::NoData,
+            )?;
+            if status.kind == SendCommandStatusKind::Success {
+                return Ok(());
+            }
+
+            self.get_ff_sense(protocol, SENSE_LEN)?;
+            sense_key = self.res_ff_sense_data().sense_key();
+            match sense_key {
+                cmds::SenseKey::RecoveredError => return Ok(()),
+                cmds::SenseKey::IllegalRequest => {
+                    println!("usbscsid: the device does not support SYNCHRONIZE CACHE");
+                    self.no_sync_cache = true;
+                    return Ok(());
+                }
+                // Says that something happened before, the command itself was not carried out
+                cmds::SenseKey::UnitAttention => (),
+                _ => break,
+            }
+        }
+        Err(ScsiError::SyncCache(sense_key))
+    }
+
     pub fn cmd_inquiry(&mut self) -> &mut cmds::Inquiry {
         plain::from_mut_bytes(&mut self.command_buffer).unwrap()
     }
@@ -185,6 +232,9 @@ impl Scsi {
         plain::from_mut_bytes(&mut self.command_buffer).unwrap()
     }
     pub fn cmd_write16(&mut self) -> &mut cmds::Write16 {
+        plain::from_mut_bytes(&mut self.command_buffer).unwrap()
+    }
+    pub fn cmd_sync_cache10(&mut self) -> &mut cmds::SyncCache10 {
         plain::from_mut_bytes(&mut self.command_buffer).unwrap()
     }
     pub fn res_standard_inquiry_data(&self) -> &StandardInquiryData {
@@ -335,5 +385,85 @@ impl<'a> BlkDescSlice<'a> {
             Self::Long(l) => l.get(idx).map(BlkDesc::Long),
             Self::General(g) => g.get(idx).map(BlkDesc::General),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fails SYNCHRONIZE CACHE with each of the sense keys in turn, then succeeds
+    struct FakeDevice {
+        sense_keys: Vec<u8>,
+        syncs: usize,
+    }
+
+    impl Protocol for FakeDevice {
+        fn send_command(
+            &mut self,
+            command: &[u8],
+            data: DeviceReqData,
+        ) -> std::result::Result<SendCommandStatus, ProtocolError> {
+            let mut status = SendCommandStatus::default();
+            match (command[0], data) {
+                (0x35, DeviceReqData::NoData) => {
+                    assert_eq!(command, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0][..]);
+                    self.syncs += 1;
+                    if !self.sense_keys.is_empty() {
+                        status.kind = SendCommandStatusKind::Failed;
+                    }
+                }
+                (0x03, DeviceReqData::In(buffer)) => {
+                    assert_eq!(usize::from(command[4]), buffer.len());
+                    buffer.fill(0);
+                    buffer[0] = 0x70;
+                    buffer[2] = self.sense_keys.remove(0);
+                }
+                (opcode, _) => panic!("unexpected command {opcode:#x}"),
+            }
+            Ok(status)
+        }
+    }
+
+    /// Flush twice, return the results and the number of SYNCHRONIZE CACHE commands
+    fn sync_twice(sense_keys: &[u8]) -> (bool, bool, usize) {
+        let mut device = FakeDevice {
+            sense_keys: sense_keys.to_vec(),
+            syncs: 0,
+        };
+        let mut scsi = Scsi {
+            command_buffer: [0xFF; 16],
+            inquiry_buffer: [0; 259],
+            data_buffer: Vec::new(),
+            block_size: 512,
+            block_count: 8,
+            no_sync_cache: false,
+        };
+        let first = scsi.sync_cache(&mut device).is_ok();
+        let second = scsi.sync_cache(&mut device).is_ok();
+        (first, second, device.syncs)
+    }
+
+    #[test]
+    fn sync_cache_is_sent_each_time() {
+        assert_eq!(sync_twice(&[]), (true, true, 2));
+    }
+
+    #[test]
+    fn a_device_without_sync_cache_is_asked_once() {
+        assert_eq!(sync_twice(&[0x05]), (true, true, 1));
+    }
+
+    #[test]
+    fn sync_cache_is_repeated_after_a_unit_attention() {
+        assert_eq!(sync_twice(&[0x06, 0x06]), (true, true, 4));
+        assert_eq!(sync_twice(&[0x06; 4]), (false, true, 5));
+    }
+
+    #[test]
+    fn a_failed_sync_cache_is_an_error() {
+        // Medium error, hardware error
+        assert_eq!(sync_twice(&[0x03]), (false, true, 2));
+        assert_eq!(sync_twice(&[0x04]), (false, true, 2));
     }
 }
