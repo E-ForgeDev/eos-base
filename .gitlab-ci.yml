@@ -3,6 +3,7 @@ workflow:
   rules:
     # E-OS fork: also run pipelines in the e-os namespace (dev branches vary: eos*, master)
     - if: '$CI_PROJECT_NAMESPACE == "e-os"'
+    - if: '$CI_PROJECT_NAMESPACE == "E-ForgeDev"'
     # The project was moved here; without this rule no pipeline starts at all.
     - if: '$CI_PROJECT_NAMESPACE == "e-forgedev-group/eos-systems"'
     - if: '$CI_COMMIT_BRANCH == "main" && $CI_PROJECT_NAMESPACE == "redox-os"'

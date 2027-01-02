@@ -1,74 +1,51 @@
-<a name="top"></a>
-<p align="center">
-  <img src="https://capsule-render.vercel.app/api?type=waving&color=0:E50914,100:0B0B0B&height=200&section=header&text=eos-base&fontSize=80&fontColor=ffffff&fontAlignY=38&desc=Fundamental%20system%20daemons%20for%20E-OS&descAlignY=60&descSize=18&animation=fadeIn" alt="eos-base"/>
-</p>
+<p align="center"><img src=".github/readme/banner.svg" alt="eos-base: Drivers and system services of E-OS" width="100%"></p>
 
-<p align="center">
-  <img src="https://readme-typing-svg.demolab.com?font=Fira+Code&weight=600&size=19&pause=900&color=E50914&center=true&vCenter=true&width=800&lines=Fundamental+system+daemons+for+E-OS;Downstream+of+redox-os%2Fbase;aarch64+nvmed+INTx+fix+%28R-401c%29" alt="tagline"/>
-</p>
+![fork of: redox-os/base](.github/readme/fork.svg) ![license: MIT](.github/readme/license.svg) ![branch: eos-july](.github/readme/branch.svg)
 
-<p align="center">
-  <img src="https://img.shields.io/badge/license-MIT-E50914?style=for-the-badge&labelColor=0B0B0B" alt="license"/>
-  <img src="https://img.shields.io/badge/Rust-E50914?style=for-the-badge&logo=rust&logoColor=white&labelColor=0B0B0B" alt="Rust"/>
-  <img src="https://img.shields.io/badge/part%20of-E--OS-E50914?style=for-the-badge&labelColor=0B0B0B" alt="part of E-OS"/>
-</p>
+[**E-OS**](https://gitlab.com/E-ForgeDev/e-os) · [**Upstream**](https://gitlab.redox-os.org/redox-os/base) · [**Polski**](README.pl.md)
 
-<p align="center"><img src="https://raw.githubusercontent.com/Gh0s777tt/Gh0s777tt/main/assets/divider.svg" width="100%" alt=""/></p>
+Everything that runs between the kernel and the first program: `init`, the drivers, the network stack, terminals, logs and RAID-1.
 
-Repository containing various system daemons, that are considered fundamental for the OS.
+## Place in the system
 
-You can see what each component does in the following list:
+```text
+eos-bootloader → eos-kernel → eos-base → eos-orbital → eos-orbutils
+```
 
-- audiod : Daemon used to process the sound drivers audio
-- bootstrap : First code that the kernel executes, responsible for spawning the init daemon
-- daemon : Redox daemon library
-- drivers
-- init : Daemon used to start most system components and programs
-- initfs : Filesystem with the necessary system components to run RedoxFS
-- ipcd : Daemon used for inter-process communication
-- logd : Daemon used to log system components and daemons
-- netstack : Daemon used for networking
-- ptyd : Daemon used for pseudo-terminal
-- ramfs : RAM filesystem
-- randd : Daemon used for random number generation
-- zerod : Daemon used to discard all writes and fill read buffers with zero
+## What we changed and why
 
-## How To Contribute
+| Area | Change | Why |
+|---|---|---|
+| USB | Hubs work, and writes to USB disks are complete and durable | A keyboard behind a hub and a pendrive can be relied on |
+| Network | `igcd`, a driver for Intel I225, I226 and igb cards | Wired network on newer boards |
+| Disks | A filesystem can flush the write cache of the disk; damaged partition tables and unusual block sizes are refused with a reason | Saved files survive a power cut, and a bad disk does not stop the system |
+| Keyboard | The Polish layout with the right Alt | ą, ę, ł and the rest can be typed |
+| Rights | The process manager checks each request, and the RAM filesystem respects owners | One user cannot change the processes or files of another |
+| RAID-1 | The size of an array comes from its disks, not from its label | A wrong label cannot cause a write past the end |
 
-To learn how to contribute you need to read the following document:
+These are the main ones. Everything we added is in the [history of `eos-july`](https://gitlab.com/E-ForgeDev/eos-base/-/commits/eos-july).
 
-- [CONTRIBUTING.md](https://gitlab.redox-os.org/redox-os/redox/-/blob/master/CONTRIBUTING.md)
+## Build
 
-If you want to contribute to drivers read its [README](drivers/README.md)
+The main repository builds it as part of the system, from [`recipes/core/base/recipe.toml`](https://gitlab.com/E-ForgeDev/e-os/-/blob/main/recipes/core/base/recipe.toml):
 
-## Development
+```sh
+git clone https://gitlab.com/E-ForgeDev/e-os.git && cd e-os
+bash scripts/eos-build.sh x86_64
+```
 
-To learn how to do development with these system components inside the Redox build system you need to read the [Build System](https://doc.redox-os.org/book/build-system-reference.html) and [Coding and Building](https://doc.redox-os.org/book/coding-and-building.html) pages.
+## Check
 
-### How To Build
+```sh
+./check.sh           # build for x86_64
+./check.sh --all     # every architecture
+./check.sh --test    # start the base system
+```
 
-It is recommended to build this system component via the Redox build system, you can learn how to do it on the [Building Redox](https://doc.redox-os.org/book/podman-build.html) page.
+## More
 
-To build and test outside the build system, [install redoxer](https://doc.redox-os.org/book/ci.html) then use `check.sh` script to build or test:
-- `./check.sh` - Check build for x86_64
-- `./check.sh --arch=ARCH` - Check build for specific ARCH (`aarch64`, `i586`, `riscv64gc`)
-- `./check.sh --all` - Check build for all ARCH
-- `./check.sh --test` - Check the base system boots up on x86_64
+[Technical details](docs/details.md)
 
-You can also use `make install` to inspect the content on `./sysroot`, or `make test-gui` to test booting with orbital interactively.
+---
 
-<p align="center"><img src="https://raw.githubusercontent.com/Gh0s777tt/Gh0s777tt/main/assets/divider.svg" width="100%" alt=""/></p>
-
-<div align="center">
-
-### 🩸 Part of the **GHOST EMPIRE** ecosystem
-
-[**E-OS**](https://github.com/Gh0s777tt/E-OS) · Rust microkernel OS &nbsp;·&nbsp; Minecraft infrastructure suite &nbsp;·&nbsp; Discord &amp; streaming platforms — forged under **Empire Forge**.
-
-<a href="https://discord.gg/Egf88V9UdH"><img src="https://img.shields.io/badge/Discord-Join%20the%20Empire-5865F2?style=for-the-badge&logo=discord&logoColor=white&labelColor=0B0B0B" alt="discord"/></a>
-<a href="mailto:ghostt77@empire-forge.com"><img src="https://img.shields.io/badge/Email-Empire%20Forge-E50914?style=for-the-badge&logo=maildotru&logoColor=white&labelColor=0B0B0B" alt="email"/></a>
-<a href="https://donatr.ee/ghost77/"><img src="https://img.shields.io/badge/%E2%9D%A4%20Support-Donate-E50914?style=for-the-badge&labelColor=0B0B0B" alt="donate"/></a>
-
-<sub><i>Black. Red. Production-grade. — © GHOST EMPIRE · Empire Forge</i></sub>
-
-</div>
+[Report a vulnerability](https://gitlab.com/E-ForgeDev/e-os/-/blob/main/SECURITY.md) · MIT, as upstream · Developed on GitLab, copied to GitHub
