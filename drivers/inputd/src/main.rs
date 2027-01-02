@@ -70,6 +70,7 @@ struct InputScheme {
     active_keymap: KeymapData,
     lshift: bool,
     rshift: bool,
+    alt_gr: bool,
 
     has_new_events: bool,
 }
@@ -89,6 +90,7 @@ impl InputScheme {
             active_keymap: KeymapData::new(KeymapKind::US),
             lshift: false,
             rshift: false,
+            alt_gr: false,
             has_new_events: false,
         }
     }
@@ -420,10 +422,13 @@ impl SchemeSync for InputScheme {
                     orbclient::K_RIGHT_SHIFT => {
                         self.rshift = key_event.pressed;
                     }
+                    orbclient::K_ALT_GR => {
+                        self.alt_gr = key_event.pressed;
+                    }
 
                     key => {
                         let shift = self.lshift | self.rshift;
-                        let ev = self.active_keymap.get_char(key, shift);
+                        let ev = self.active_keymap.get_char(key, shift, self.alt_gr);
                         key_event.character = ev;
                         events.to_mut()[i] = key_event.to_event();
                     }
@@ -651,7 +656,7 @@ fn main() {
             // List available keymaps
             "--keymaps" => {
                 // TODO: configurable KeymapKind using files
-                for key in vec!["dvorak", "us", "gb", "azerty", "bepo", "it"] {
+                for key in KeymapKind::ALL {
                     println!("{}", key);
                 }
             }
