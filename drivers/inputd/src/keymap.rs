@@ -340,6 +340,20 @@ mod keymaps {
         (orbclient::K_SLASH, ['-', '_']),
         (orbclient::K_SPACE, [' ', ' ']),
     ];
+
+    /// Polish (programmers): the US layout, and these with the right Alt key.
+    pub static PL_ALT_GR: [(u8, [char; 2]); 10] = [
+        (orbclient::K_A, ['ą', 'Ą']),
+        (orbclient::K_C, ['ć', 'Ć']),
+        (orbclient::K_E, ['ę', 'Ę']),
+        (orbclient::K_L, ['ł', 'Ł']),
+        (orbclient::K_N, ['ń', 'Ń']),
+        (orbclient::K_O, ['ó', 'Ó']),
+        (orbclient::K_S, ['ś', 'Ś']),
+        (orbclient::K_X, ['ź', 'Ź']),
+        (orbclient::K_Z, ['ż', 'Ż']),
+        (orbclient::K_U, ['€', '€']),
+    ];
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -351,16 +365,25 @@ pub enum KeymapKind {
     Azerty,
     Bepo,
     IT,
+    PL,
+}
+
+impl KeymapKind {
+    /// In the order of their numbers.
+    pub const ALL: [KeymapKind; 7] = [
+        KeymapKind::US,
+        KeymapKind::GB,
+        KeymapKind::Dvorak,
+        KeymapKind::Azerty,
+        KeymapKind::Bepo,
+        KeymapKind::IT,
+        KeymapKind::PL,
+    ];
 }
 
 impl From<usize> for KeymapKind {
     fn from(value: usize) -> Self {
-        if value > (KeymapKind::IT as usize) {
-            KeymapKind::US
-        } else {
-            // SAFETY: Checked above
-            unsafe { std::mem::transmute(value) }
-        }
+        Self::ALL.get(value).copied().unwrap_or(KeymapKind::US)
     }
 }
 
@@ -379,6 +402,7 @@ impl FromStr for KeymapKind {
             "azerty" => KeymapKind::Azerty,
             "bepo" => KeymapKind::Bepo,
             "it" => KeymapKind::IT,
+            "pl" => KeymapKind::PL,
             &_ => return Err(ParseKeymapError(())),
         };
 
@@ -395,6 +419,7 @@ impl Display for KeymapKind {
             KeymapKind::Azerty => "azerty",
             KeymapKind::Bepo => "bepo",
             KeymapKind::IT => "it",
+            KeymapKind::PL => "pl",
         };
         f.write_str(s)
     }
@@ -402,13 +427,15 @@ impl Display for KeymapKind {
 
 pub struct KeymapData {
     pub keymap_hash: HashMap<u8, [char; 2]>,
+    /// Characters typed with the right Alt key. Empty in most layouts.
+    pub alt_gr_hash: HashMap<u8, [char; 2]>,
     pub kind: KeymapKind,
 }
 
 impl KeymapData {
     pub fn new(kind: KeymapKind) -> Self {
         let keymap_hash = match kind {
-            KeymapKind::US => HashMap::from(keymaps::US),
+            KeymapKind::US | KeymapKind::PL => HashMap::from(keymaps::US),
             KeymapKind::GB => HashMap::from(keymaps::GB),
             KeymapKind::Dvorak => HashMap::from(keymaps::DVORAK),
             KeymapKind::Azerty => HashMap::from(keymaps::AZERTY),
@@ -416,23 +443,71 @@ impl KeymapData {
             KeymapKind::IT => HashMap::from(keymaps::IT),
         };
 
-        Self { keymap_hash, kind }
+        let alt_gr_hash = match kind {
+            KeymapKind::PL => HashMap::from(keymaps::PL_ALT_GR),
+            _ => HashMap::new(),
+        };
+
+        Self {
+            keymap_hash,
+            alt_gr_hash,
+            kind,
+        }
     }
 
     pub fn get_kind(&self) -> KeymapKind {
         self.kind
     }
 
-    // TODO: AltGr, Numlock
-    pub fn get_char(&self, scancode: u8, shift: bool) -> char {
-        if let Some(c) = self.keymap_hash.get(&scancode) {
-            if shift {
-                c[1]
-            } else {
-                c[0]
+    // TODO: Numlock, and AltGr of the other layouts
+    /// A key without a character of its own for the right Alt key gives its ordinary one, so a
+    /// space typed while the key is still held down is not lost.
+    pub fn get_char(&self, scancode: u8, shift: bool, alt_gr: bool) -> char {
+        let special = self.alt_gr_hash.get(&scancode).filter(|_| alt_gr);
+        special
+            .or_else(|| self.keymap_hash.get(&scancode))
+            .map_or('\0', |c| c[usize::from(shift)])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn types(kind: KeymapKind, shift: bool, alt_gr: bool) -> String {
+        use orbclient::*;
+        let keymap = KeymapData::new(kind);
+        [K_A, K_C, K_E, K_L, K_N, K_O, K_S, K_X, K_Z, K_U, K_SPACE]
+            .iter()
+            .map(|key| keymap.get_char(*key, shift, alt_gr))
+            .collect()
+    }
+
+    #[test]
+    fn polish_letters_need_the_right_alt_key() {
+        assert_eq!(types(KeymapKind::PL, false, true), "ąćęłńóśźż€ ");
+        assert_eq!(types(KeymapKind::PL, true, true), "ĄĆĘŁŃÓŚŹŻ€ ");
+        assert_eq!(types(KeymapKind::PL, false, false), "acelnosxzu ");
+        assert_eq!(types(KeymapKind::PL, true, false), "ACELNOSXZU ");
+    }
+
+    #[test]
+    fn the_right_alt_key_changes_nothing_elsewhere() {
+        for kind in KeymapKind::ALL {
+            if kind != KeymapKind::PL {
+                assert_eq!(types(kind, false, true), types(kind, false, false));
             }
-        } else {
-            '\0'
         }
+    }
+
+    /// The number travels between `inputd -K` and the daemon.
+    #[test]
+    fn names_and_numbers_agree() {
+        for (i, kind) in KeymapKind::ALL.into_iter().enumerate() {
+            assert_eq!(kind as usize, i);
+            assert_eq!(KeymapKind::from(i), kind);
+            assert_eq!(kind.to_string().parse(), Ok(kind));
+        }
+        assert_eq!(KeymapKind::from(KeymapKind::ALL.len()), KeymapKind::US);
     }
 }
